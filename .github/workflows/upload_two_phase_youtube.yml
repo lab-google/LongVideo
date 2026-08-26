@@ -154,7 +154,7 @@ jobs:
             fi
           else
             if [ -f two_phase_output.log ] && grep -q "RESULT_YOUTUBE_URL=https://" two_phase_output.log; then
-              YT_URL=$(grep "RESULT_YOUTUBE_URL=" two_phase_output.log | head -n1 | cut -d'=' -f2-)
+              YT_URL=$(grep "RESULT_YOUTUBE_URL=" two_phase_output.log | head -n1 | sed 's/^RESULT_YOUTUBE_URL=//')
               echo "## 🎉 兩階段上傳【階段二：影片發布】✅ 成功完成" >> $GITHUB_STEP_SUMMARY
               echo "" >> $GITHUB_STEP_SUMMARY
               echo "| 項目 | 內容 |" >> $GITHUB_STEP_SUMMARY
