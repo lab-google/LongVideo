@@ -65,15 +65,42 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
+          set -eo pipefail
           ARGS="--target ${{ github.event.inputs.target }}"
           if [ "${{ github.event.inputs.skip_upload }}" = "true" ]; then
             ARGS="$ARGS --skip-upload"
           fi
-          python -m src.main $ARGS
+          python -m src.main $ARGS 2>&1 | tee merge_output.log
 
       - name: Workflow Summary
         if: always()
         run: |
-          echo "### 🎬 LongVideo 合成與上傳執行完成" >> $GITHUB_STEP_SUMMARY
-          echo "- **執行目標**：\`${{ github.event.inputs.target }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **目標 Hugging Face Dataset**：[hub-google/LongVideo](https://huggingface.co/datasets/hub-google/LongVideo)" >> $GITHUB_STEP_SUMMARY
+          if [ -f merge_output.log ] && grep -q "Finished pipeline" merge_output.log; then
+            echo "## 🎬 LongVideo 合成與 Hugging Face 發布結果：✅ 成功完成" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "| 項目 | 內容 |" >> $GITHUB_STEP_SUMMARY
+            echo "| :--- | :--- |" >> $GITHUB_STEP_SUMMARY
+            echo "| 🎯 **執行目標** | \`${{ github.event.inputs.target }}\` |" >> $GITHUB_STEP_SUMMARY
+            echo "| 📂 **Hugging Face 倉庫目錄** | [audiobook-archive/LongVideo](https://huggingface.co/datasets/hub-google/audiobook-archive/tree/main/LongVideo) |" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "> 💡 影片已成功合併並儲存至 Hugging Face 資料集，可隨時串流發布至 YouTube。" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "## 🎬 LongVideo 合成與 Hugging Face 發布結果：❌ 執行失敗" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "> ⚠️ **錯誤警告**：本次合成或發布未順利完成，請檢查下方日誌。" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "| 項目 | 內容 |" >> $GITHUB_STEP_SUMMARY
+            echo "| :--- | :--- |" >> $GITHUB_STEP_SUMMARY
+            echo "| 🎯 **執行目標** | \`${{ github.event.inputs.target }}\` |" >> $GITHUB_STEP_SUMMARY
+            echo "| ❌ **執行狀態** | **失敗** |" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### 📋 錯誤記錄摘錄" >> $GITHUB_STEP_SUMMARY
+            echo '```text' >> $GITHUB_STEP_SUMMARY
+            if [ -f merge_output.log ]; then
+              tail -n 25 merge_output.log >> $GITHUB_STEP_SUMMARY
+            else
+              echo "未找到執行記錄檔 (merge_output.log)。" >> $GITHUB_STEP_SUMMARY
+            fi
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            exit 1
+          fi

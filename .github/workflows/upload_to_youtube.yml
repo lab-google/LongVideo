@@ -48,8 +48,12 @@ jobs:
           pip install -r requirements.txt
 
       - name: Stream Upload to YouTube (Zero-Disk)
+        id: upload_step
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          VIDEO_FILENAME: ${{ github.event.inputs.video_filename }}
+          PRIVACY_STATUS: ${{ github.event.inputs.privacy }}
+          CUSTOM_TITLE: ${{ github.event.inputs.custom_title }}
           YOUTUBE_CLIENT_ID_1: ${{ secrets.YOUTUBE_CLIENT_ID_1 }}
           YOUTUBE_CLIENT_SECRET_1: ${{ secrets.YOUTUBE_CLIENT_SECRET_1 }}
           YOUTUBE_REFRESH_TOKEN_1: ${{ secrets.YOUTUBE_REFRESH_TOKEN_1 }}
@@ -84,22 +88,58 @@ jobs:
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
         run: |
-          ARGS="--filename \"${{ github.event.inputs.video_filename }}\" --privacy \"${{ github.event.inputs.privacy }}\""
-          if [ -n "${{ github.event.inputs.custom_title }}" ]; then
-            ARGS="$ARGS --title \"${{ github.event.inputs.custom_title }}\""
+          set -eo pipefail
+          
+          CMD_ARGS=(--filename "$VIDEO_FILENAME" --privacy "$PRIVACY_STATUS")
+          if [ -n "$CUSTOM_TITLE" ]; then
+            CMD_ARGS+=(--title "$CUSTOM_TITLE")
           fi
           
-          python -m src.youtube_stream_uploader $ARGS | tee upload_output.log
+          python -m src.youtube_stream_uploader "${CMD_ARGS[@]}" 2>&1 | tee upload_output.log
+          
+          if ! grep -q "RESULT_YOUTUBE_URL=https://" upload_output.log; then
+            echo "::error::未偵測到有效的 YouTube 影片網址，上傳未完成！"
+            exit 1
+          fi
 
       - name: Workflow Summary
         if: always()
         run: |
-          echo "### 🎬 YouTube 雲端上傳執行摘要" >> $GITHUB_STEP_SUMMARY
-          echo "- **目標檔案**：\`${{ github.event.inputs.video_filename }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **發布頻道**：完結小說" >> $GITHUB_STEP_SUMMARY
-          echo "- **隱私權限**：\`${{ github.event.inputs.privacy }}\`" >> $GITHUB_STEP_SUMMARY
-          
-          if grep -q "RESULT_YOUTUBE_URL=" upload_output.log; then
+          if [ -f upload_output.log ] && grep -q "RESULT_YOUTUBE_URL=https://" upload_output.log; then
             YT_URL=$(grep "RESULT_YOUTUBE_URL=" upload_output.log | head -n1 | cut -d'=' -f2)
-            echo "- **YouTube 影片網址**：[$YT_URL]($YT_URL)" >> $GITHUB_STEP_SUMMARY
+            YT_TITLE=$(grep "RESULT_YOUTUBE_TITLE=" upload_output.log | head -n1 | cut -d'=' -f2)
+            
+            echo "## 🎬 YouTube 上傳結果：✅ 成功發布" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "| 項目 | 內容 |" >> $GITHUB_STEP_SUMMARY
+            echo "| :--- | :--- |" >> $GITHUB_STEP_SUMMARY
+            echo "| 🔗 **YouTube 影片網址** | [**$YT_URL**]($YT_URL) |" >> $GITHUB_STEP_SUMMARY
+            if [ -n "$YT_TITLE" ]; then
+              echo "| 🏷️ **影片標題** | \`$YT_TITLE\` |" >> $GITHUB_STEP_SUMMARY
+            fi
+            echo "| 📁 **目標檔案** | \`${{ github.event.inputs.video_filename }}\` |" >> $GITHUB_STEP_SUMMARY
+            echo "| 📺 **發布頻道** | 完結小說 |" >> $GITHUB_STEP_SUMMARY
+            echo "| 🔒 **隱私狀態** | \`${{ github.event.inputs.privacy }}\` |" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "> 💡 影片已成功送達 YouTube 並已取得正式影片網址。" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "## 🎬 YouTube 上傳結果：❌ 執行失敗（未產生影片網址）" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "> ⚠️ **錯誤警告**：本次任務**未能成功將影片上傳至 YouTube**，未取得任何影片網址。" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "| 項目 | 內容 |" >> $GITHUB_STEP_SUMMARY
+            echo "| :--- | :--- |" >> $GITHUB_STEP_SUMMARY
+            echo "| 📁 **目標檔案** | \`${{ github.event.inputs.video_filename }}\` |" >> $GITHUB_STEP_SUMMARY
+            echo "| 🔒 **設定權限** | \`${{ github.event.inputs.privacy }}\` |" >> $GITHUB_STEP_SUMMARY
+            echo "| ❌ **執行狀態** | **失敗（未完成上傳）** |" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### 📋 錯誤記錄摘錄" >> $GITHUB_STEP_SUMMARY
+            echo '```text' >> $GITHUB_STEP_SUMMARY
+            if [ -f upload_output.log ]; then
+              tail -n 25 upload_output.log >> $GITHUB_STEP_SUMMARY
+            else
+              echo "未找到執行記錄檔 (upload_output.log)。" >> $GITHUB_STEP_SUMMARY
+            fi
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            exit 1
           fi

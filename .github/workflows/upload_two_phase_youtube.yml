@@ -1,0 +1,171 @@
+name: YouTube Two-Phase Resumable Upload (98% Pause / 24h Resume)
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: '執行階段 (pause_at_98 或 resume_last_2pct)'
+        required: true
+        type: choice
+        default: 'pause_at_98'
+        options:
+          - 'pause_at_98'
+          - 'resume_last_2pct'
+      video_filename:
+        description: 'Hugging Face 上要上傳的影片檔名 (例如: 第1-2部_22小時.mp4)'
+        required: true
+        type: string
+        default: '第1-2部_22小時.mp4'
+      upload_session_url:
+        description: '[續傳模式專用] Phase 1 產生的 YouTube Resumable Upload URL (若為 pause_at_98 請留空)'
+        required: false
+        type: string
+        default: ''
+      privacy:
+        description: 'YouTube 影片隱私權限'
+        required: true
+        default: 'public'
+        type: choice
+        options:
+          - 'public'
+          - 'unlisted'
+          - 'private'
+      custom_title:
+        description: '自訂 YouTube 標題 (留空則自動產生)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  two_phase_upload:
+    name: "${{ github.event.inputs.action }}: ${{ github.event.inputs.video_filename }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Execute Two-Phase Upload
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          ACTION: ${{ github.event.inputs.action }}
+          FILENAME: ${{ github.event.inputs.video_filename }}
+          PRIVACY: ${{ github.event.inputs.privacy }}
+          TITLE: ${{ github.event.inputs.custom_title }}
+          SESSION_URL: ${{ github.event.inputs.upload_session_url }}
+          YOUTUBE_CLIENT_ID_1: ${{ secrets.YOUTUBE_CLIENT_ID_1 }}
+          YOUTUBE_CLIENT_SECRET_1: ${{ secrets.YOUTUBE_CLIENT_SECRET_1 }}
+          YOUTUBE_REFRESH_TOKEN_1: ${{ secrets.YOUTUBE_REFRESH_TOKEN_1 }}
+          YOUTUBE_CLIENT_ID_2: ${{ secrets.YOUTUBE_CLIENT_ID_2 }}
+          YOUTUBE_CLIENT_SECRET_2: ${{ secrets.YOUTUBE_CLIENT_SECRET_2 }}
+          YOUTUBE_REFRESH_TOKEN_2: ${{ secrets.YOUTUBE_REFRESH_TOKEN_2 }}
+          YOUTUBE_CLIENT_ID_3: ${{ secrets.YOUTUBE_CLIENT_ID_3 }}
+          YOUTUBE_CLIENT_SECRET_3: ${{ secrets.YOUTUBE_CLIENT_SECRET_3 }}
+          YOUTUBE_REFRESH_TOKEN_3: ${{ secrets.YOUTUBE_REFRESH_TOKEN_3 }}
+          YOUTUBE_CLIENT_ID_4: ${{ secrets.YOUTUBE_CLIENT_ID_4 }}
+          YOUTUBE_CLIENT_SECRET_4: ${{ secrets.YOUTUBE_CLIENT_SECRET_4 }}
+          YOUTUBE_REFRESH_TOKEN_4: ${{ secrets.YOUTUBE_REFRESH_TOKEN_4 }}
+          YOUTUBE_CLIENT_ID_5: ${{ secrets.YOUTUBE_CLIENT_ID_5 }}
+          YOUTUBE_CLIENT_SECRET_5: ${{ secrets.YOUTUBE_CLIENT_SECRET_5 }}
+          YOUTUBE_REFRESH_TOKEN_5: ${{ secrets.YOUTUBE_REFRESH_TOKEN_5 }}
+          YOUTUBE_CLIENT_ID_6: ${{ secrets.YOUTUBE_CLIENT_ID_6 }}
+          YOUTUBE_CLIENT_SECRET_6: ${{ secrets.YOUTUBE_CLIENT_SECRET_6 }}
+          YOUTUBE_REFRESH_TOKEN_6: ${{ secrets.YOUTUBE_REFRESH_TOKEN_6 }}
+          YOUTUBE_CLIENT_ID_7: ${{ secrets.YOUTUBE_CLIENT_ID_7 }}
+          YOUTUBE_CLIENT_SECRET_7: ${{ secrets.YOUTUBE_CLIENT_SECRET_7 }}
+          YOUTUBE_REFRESH_TOKEN_7: ${{ secrets.YOUTUBE_REFRESH_TOKEN_7 }}
+          YOUTUBE_CLIENT_ID_8: ${{ secrets.YOUTUBE_CLIENT_ID_8 }}
+          YOUTUBE_CLIENT_SECRET_8: ${{ secrets.YOUTUBE_CLIENT_SECRET_8 }}
+          YOUTUBE_REFRESH_TOKEN_8: ${{ secrets.YOUTUBE_REFRESH_TOKEN_8 }}
+          YOUTUBE_CLIENT_ID_9: ${{ secrets.YOUTUBE_CLIENT_ID_9 }}
+          YOUTUBE_CLIENT_SECRET_9: ${{ secrets.YOUTUBE_CLIENT_SECRET_9 }}
+          YOUTUBE_REFRESH_TOKEN_9: ${{ secrets.YOUTUBE_REFRESH_TOKEN_9 }}
+          YOUTUBE_CLIENT_ID_10: ${{ secrets.YOUTUBE_CLIENT_ID_10 }}
+          YOUTUBE_CLIENT_SECRET_10: ${{ secrets.YOUTUBE_CLIENT_SECRET_10 }}
+          YOUTUBE_REFRESH_TOKEN_10: ${{ secrets.YOUTUBE_REFRESH_TOKEN_10 }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+        run: |
+          set -eo pipefail
+
+          if [ "$ACTION" = "pause_at_98" ]; then
+            CMD_ARGS=(--action pause --filename "$FILENAME" --pause-pct 98 --privacy "$PRIVACY")
+            if [ -n "$TITLE" ]; then
+              CMD_ARGS+=(--title "$TITLE")
+            fi
+          else
+            CMD_ARGS=(--action resume --filename "$FILENAME" --privacy "$PRIVACY")
+            if [ -n "$SESSION_URL" ]; then
+              CMD_ARGS+=(--upload-url "$SESSION_URL")
+            fi
+          fi
+
+          python -m src.youtube_two_phase_uploader "${CMD_ARGS[@]}" 2>&1 | tee two_phase_output.log
+
+      - name: Save Session Artifact (Phase 1)
+        if: ${{ github.event.inputs.action == 'pause_at_98' && always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: upload_session_state
+          path: upload_session_state.json
+          if-no-files-found: ignore
+
+      - name: Workflow Summary
+        if: always()
+        run: |
+          ACTION="${{ github.event.inputs.action }}"
+          if [ "$ACTION" = "pause_at_98" ]; then
+            if [ -f two_phase_output.log ] && grep -q "SESSION_STATE_JSON=" two_phase_output.log; then
+              SESSION_JSON=$(grep "SESSION_STATE_JSON=" two_phase_output.log | head -n1 | cut -d'=' -f2-)
+              echo "## ⏸ 兩階段上傳【階段一：98% 暫停】✅ 執行成功" >> $GITHUB_STEP_SUMMARY
+              echo "" >> $GITHUB_STEP_SUMMARY
+              echo "| 項目 | 內容 |" >> $GITHUB_STEP_SUMMARY
+              echo "| :--- | :--- |" >> $GITHUB_STEP_SUMMARY
+              echo "| 📁 **目標檔案** | \`${{ github.event.inputs.video_filename }}\` |" >> $GITHUB_STEP_SUMMARY
+              echo "| 🔒 **隱私權限** | \`${{ github.event.inputs.privacy }}\` |" >> $GITHUB_STEP_SUMMARY
+              echo "" >> $GITHUB_STEP_SUMMARY
+              echo "### 🔑 階段一 Session 資訊 (請用於階段二 resume)" >> $GITHUB_STEP_SUMMARY
+              echo '```json' >> $GITHUB_STEP_SUMMARY
+              echo "$SESSION_JSON" >> $GITHUB_STEP_SUMMARY
+              echo '```' >> $GITHUB_STEP_SUMMARY
+            else
+              echo "## ⏸ 兩階段上傳【階段一】❌ 執行失敗" >> $GITHUB_STEP_SUMMARY
+              echo '```text' >> $GITHUB_STEP_SUMMARY
+              [ -f two_phase_output.log ] && tail -n 25 two_phase_output.log >> $GITHUB_STEP_SUMMARY
+              echo '```' >> $GITHUB_STEP_SUMMARY
+              exit 1
+            fi
+          else
+            if [ -f two_phase_output.log ] && grep -q "RESULT_YOUTUBE_URL=https://" two_phase_output.log; then
+              YT_URL=$(grep "RESULT_YOUTUBE_URL=" two_phase_output.log | head -n1 | cut -d'=' -f2)
+              echo "## 🎉 兩階段上傳【階段二：影片發布】✅ 成功完成" >> $GITHUB_STEP_SUMMARY
+              echo "" >> $GITHUB_STEP_SUMMARY
+              echo "| 項目 | 內容 |" >> $GITHUB_STEP_SUMMARY
+              echo "| :--- | :--- |" >> $GITHUB_STEP_SUMMARY
+              echo "| 🔗 **YouTube 影片網址** | [**$YT_URL**]($YT_URL) |" >> $GITHUB_STEP_SUMMARY
+              echo "| 📁 **目標檔案** | \`${{ github.event.inputs.video_filename }}\` |" >> $GITHUB_STEP_SUMMARY
+              echo "| 🔒 **隱私權限** | \`${{ github.event.inputs.privacy }}\` |" >> $GITHUB_STEP_SUMMARY
+            else
+              echo "## 🎉 兩階段上傳【階段二】❌ 發布失敗（未取得 YouTube 影片網址）" >> $GITHUB_STEP_SUMMARY
+              echo '```text' >> $GITHUB_STEP_SUMMARY
+              [ -f two_phase_output.log ] && tail -n 25 two_phase_output.log >> $GITHUB_STEP_SUMMARY
+              echo '```' >> $GITHUB_STEP_SUMMARY
+              exit 1
+            fi
+          fi

@@ -135,17 +135,22 @@ def get_youtube_credentials() -> Credentials:
         refresh_token = os.getenv(f"YOUTUBE_REFRESH_TOKEN{slot}", "").strip()
 
         if client_id and client_secret and refresh_token:
-            logger.info(f"成功載入 YouTube 憑證槽位 (Slot: {slot or 'default'})")
-            creds = Credentials(
-                token=None,
-                refresh_token=refresh_token,
-                token_uri="https://oauth2.googleapis.com/token",
-                client_id=client_id,
-                client_secret=client_secret,
-                scopes=YOUTUBE_SCOPES
-            )
-            creds.refresh(Request())
-            return creds
+            slot_name = f"Slot{slot}" if slot else "Default"
+            logger.info(f"嘗試載入 YouTube 憑證槽位 ({slot_name})...")
+            try:
+                creds = Credentials(
+                    token=None,
+                    refresh_token=refresh_token,
+                    token_uri="https://oauth2.googleapis.com/token",
+                    client_id=client_id,
+                    client_secret=client_secret,
+                    scopes=YOUTUBE_SCOPES
+                )
+                creds.refresh(Request())
+                logger.info(f"成功通過 YouTube 憑證驗證 ({slot_name})！")
+                return creds
+            except Exception as e:
+                logger.warning(f"槽位 {slot_name} 憑證刷新失敗: {e}，嘗試下一個槽位...")
 
     raise ValueError("找不到有效的 YouTube 憑證！請確認 GitHub Secrets 或 .env 中已設置 YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET, YOUTUBE_REFRESH_TOKEN。")
 
@@ -304,8 +309,13 @@ def main():
         dataset=args.dataset,
         folder=args.folder
     )
+
+    default_title, _ = format_default_metadata(args.filename)
+    final_title = args.title if args.title else default_title
+    print(f"RESULT_YOUTUBE_TITLE={final_title}")
     print(f"RESULT_YOUTUBE_URL={video_url}")
 
 
 if __name__ == "__main__":
     main()
+

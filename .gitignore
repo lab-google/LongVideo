@@ -63,3 +63,5 @@ desktop.ini
 *.log
 .cache/
 .pytest_cache/
+upload_session_state.json
+resumable_sessions.json
