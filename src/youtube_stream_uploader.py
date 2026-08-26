@@ -26,43 +26,74 @@ from src.config import (
     YOUTUBE_DEFAULT_CHANNEL
 )
 
-logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
+# 強制無緩衝即時輸出
+sys.stdout.reconfigure(line_buffering=True)
+
+handler = logging.StreamHandler(sys.stdout)
+handler.setLevel(logging.INFO)
+formatter = logging.Formatter("[%(asctime)s] %(levelname)s: %(message)s")
+handler.setFormatter(formatter)
+
+logging.basicConfig(level=logging.INFO, handlers=[handler])
 logger = logging.getLogger("youtube_uploader")
 
 
 class StreamingHttpIO(io.RawIOBase):
     """
     透過 HTTP Range 請求將遠端 Hugging Face 檔案封裝為 Python 流式可隨機存取之檔案物件 (file-like)。
-    此物件相容 MediaIoBaseUpload，使 50GB+ 影片能在記憶體中以 16MB Chunk 串流上傳，硬碟佔用 0 MB。
+    支援 CDN Pre-signed URL 自動逾期刷新與斷線重試，硬碟佔用 0 MB。
     """
-    def __init__(self, url: str, token: Optional[str] = None, chunk_size: int = 16 * 1024 * 1024):
-        self.url = url
+    def __init__(self, url: str, token: Optional[str] = None, chunk_size: int = 32 * 1024 * 1024):
+        self.resolve_url = url
+        self.token = token
         self.chunk_size = chunk_size
         self.headers = {}
         if token:
             self.headers["Authorization"] = f"Bearer {token}"
         
         self.session = requests.Session()
-        self.session.headers.update(self.headers)
-        
-        # 1. 取得檔案總大小
-        logger.info(f"正在偵測遠端檔案大小: {self.url}...")
-        resp = self.session.head(self.url, allow_redirects=True, timeout=30)
-        if resp.status_code >= 400:
-            # 部分伺服器不支援 HEAD，改用 Range 0-0
-            resp = self.session.get(self.url, headers={"Range": "bytes=0-0"}, allow_redirects=True, timeout=30)
-            if "Content-Range" in resp.headers:
-                self.total_size = int(resp.headers["Content-Range"].split("/")[-1])
-            else:
-                self.total_size = int(resp.headers.get("Content-Length", 0))
+        self.direct_url = None
+        self.total_size = 0
+        self.position = 0
+
+        self._refresh_direct_url(initial=True)
+
+    def _refresh_direct_url(self, initial: bool = False):
+        """解析 Hugging Face 重導向以取得最新的 CDN Pre-signed Direct URL"""
+        if initial:
+            logger.info(f"正在偵測遠端檔案: {self.resolve_url}...")
         else:
-            self.total_size = int(resp.headers.get("Content-Length", 0))
+            logger.info(f"正在刷新 CDN 串流連結: {self.resolve_url}...")
+
+        self.session = requests.Session()
+        req_headers = dict(self.headers)
+
+        resp = self.session.get(self.resolve_url, headers=req_headers, allow_redirects=True, stream=True, timeout=30)
+        if resp.status_code in (200, 206, 302, 307):
+            self.direct_url = resp.url
+            if initial or self.total_size <= 0:
+                if "Content-Range" in resp.headers:
+                    self.total_size = int(resp.headers["Content-Range"].split("/")[-1])
+                else:
+                    self.total_size = int(resp.headers.get("Content-Length", 0))
+            resp.close()
+        else:
+            resp_text = resp.text[:200]
+            resp.close()
+            raise ValueError(f"無法解析 Hugging Face 遠端檔案連結 (狀態碼 {resp.status_code}): {resp_text}")
+
+        if self.total_size <= 0:
+            head_resp = self.session.head(self.direct_url, timeout=30)
+            self.total_size = int(head_resp.headers.get("Content-Length", 0))
+            head_resp.close()
 
         if self.total_size <= 0:
             raise ValueError(f"無法取得遠端檔案大小，伺服器回應長度: {self.total_size}")
 
-        logger.info(f"遠端檔案大小確認: {self.total_size / (1024*1024*1024):.2f} GB ({self.total_size:,} bytes)")
-        self.position = 0
+        if initial:
+            logger.info(f"遠端檔案大小確認: {self.total_size / (1024*1024*1024):.2f} GB ({self.total_size:,} bytes)")
+        else:
+            logger.info(f"成功更新 CDN 串流 Direct URL，繼續傳輸...")
 
     def readable(self) -> bool:
         return True
@@ -98,23 +129,29 @@ class StreamingHttpIO(io.RawIOBase):
         end_pos = min(self.position + size - 1, self.total_size - 1)
         range_header = {"Range": f"bytes={self.position}-{end_pos}"}
         
-        # 進行 HTTP Range 重試機制
         max_retries = 5
         for attempt in range(1, max_retries + 1):
             try:
-                resp = self.session.get(self.url, headers=range_header, stream=True, timeout=60)
+                target_url = self.direct_url if self.direct_url else self.resolve_url
+                resp = self.session.get(target_url, headers=range_header, stream=True, timeout=60)
                 if resp.status_code in (200, 206):
                     data = resp.content
                     b[:len(data)] = data
                     bytes_read = len(data)
                     self.position += bytes_read
                     return bytes_read
+                elif resp.status_code in (400, 401, 403, 404, 410):
+                    logger.warning(f"CDN 連結已逾期或無效 (HTTP {resp.status_code})，正在重新獲取新連結 (第 {attempt}/{max_retries} 次)...")
+                    self._refresh_direct_url()
+                    time.sleep(1)
                 else:
-                    raise IOError(f"HTTP Range 回應異常 (狀態碼 {resp.status_code})")
+                    raise IOError(f"HTTP Range 回應異常 (狀態碼 {resp.status_code}): {resp.text[:200]}")
             except Exception as e:
                 logger.warning(f"串流讀取區塊失敗 (第 {attempt}/{max_retries} 次重試): {e}")
                 if attempt == max_retries:
                     raise
+                if attempt >= 2:
+                    self._refresh_direct_url()
                 time.sleep(attempt * 2)
         return 0
 
@@ -193,7 +230,6 @@ def upload_stream_to_youtube(
     """
     將 Hugging Face 上的影片直接串流上傳至 YouTube。
     """
-    # 1. 構建 Hugging Face Direct Download URL
     clean_folder = folder.strip("/")
     path_in_repo = f"{clean_folder}/{video_filename}" if clean_folder else video_filename
     encoded_path = urllib.parse.quote(path_in_repo)
@@ -201,24 +237,22 @@ def upload_stream_to_youtube(
     
     logger.info(f"準備從 Hugging Face 串流上傳: {hf_resolve_url}")
 
-    # 2. 建立串流 IO 物件 (16MB Chunk)
-    stream_io = StreamingHttpIO(url=hf_resolve_url, token=token, chunk_size=16 * 1024 * 1024)
+    chunk_size = 32 * 1024 * 1024  # 32MB Chunk
+    stream_io = StreamingHttpIO(url=hf_resolve_url, token=token, chunk_size=chunk_size)
     total_size = stream_io.total_size
 
-    # 3. 取得 YouTube 授權與客戶端
     creds = get_youtube_credentials()
     youtube = build("youtube", "v3", credentials=creds)
 
-    # 4. 準備影片中繼資料
     default_title, default_desc = format_default_metadata(video_filename)
     title = custom_title if custom_title else default_title
     
     body = {
         "snippet": {
-            "title": title[:100],  # YouTube 標題上限 100 字元
+            "title": title[:100],
             "description": default_desc,
             "tags": ["完結小說", "有聲小說", "大主宰", "有聲書", "小說推薦"],
-            "categoryId": "24"  # Entertainment
+            "categoryId": "24"
         },
         "status": {
             "privacyStatus": privacy,
@@ -228,11 +262,10 @@ def upload_stream_to_youtube(
 
     logger.info(f"上傳設定 -> 標題: '{title}', 隱私狀態: '{privacy}', 總大小: {total_size / (1024*1024*1024):.2f} GB")
 
-    # 5. 建立 Google MediaIoBaseUpload 斷點續傳請求
     media = MediaIoBaseUpload(
         stream_io,
         mimetype="video/mp4",
-        chunksize=16 * 1024 * 1024,
+        chunksize=chunk_size,
         resumable=True
     )
 
@@ -242,39 +275,56 @@ def upload_stream_to_youtube(
         media_body=media
     )
 
-    # 6. 執行分塊串流上傳迴圈
     logger.info("=" * 60)
     logger.info("🚀 開始雲端記憶體串流上傳至 YouTube (Zero-Disk)...")
     logger.info("=" * 60)
+    sys.stdout.flush()
     
     response = None
     start_time = time.time()
     last_logged_pct = -1
+    last_log_time = time.time()
+    consecutive_errors = 0
+    max_consecutive_errors = 8
 
     while response is None:
         try:
             status, response = insert_request.next_chunk()
+            consecutive_errors = 0
             if status:
                 progress_pct = int(status.progress() * 100)
-                if progress_pct != last_logged_pct and progress_pct % 5 == 0:
+                current_time = time.time()
+                elapsed = current_time - start_time
+                uploaded_mb = status.resumable_progress / (1024 * 1024)
+                total_mb = total_size / (1024 * 1024)
+                speed_mb = uploaded_mb / max(elapsed, 1)
+                remaining_bytes = max(0, total_size - status.resumable_progress)
+                eta_seconds = remaining_bytes / max(speed_mb * 1024 * 1024, 1)
+                eta_str = f"{int(eta_seconds // 60)}分 {int(eta_seconds % 60):02d}秒" if eta_seconds > 0 else "即將完成"
+
+                # 每 5% 或每經過 30 秒印出一次進度
+                if (progress_pct != last_logged_pct and progress_pct % 5 == 0) or (current_time - last_log_time >= 30):
                     last_logged_pct = progress_pct
-                    elapsed = time.time() - start_time
-                    uploaded_mb = status.resumable_progress / (1024 * 1024)
-                    total_mb = total_size / (1024 * 1024)
-                    speed_mb = uploaded_mb / max(elapsed, 1)
+                    last_log_time = current_time
                     logger.info(
                         f"📊 上傳進度: {progress_pct}% ({uploaded_mb:.1f} MB / {total_mb:.1f} MB) "
-                        f"| 速度: {speed_mb:.2f} MB/s | 已耗時: {elapsed:.0f}s"
+                        f"| 速度: {speed_mb:.2f} MB/s | 已耗時: {int(elapsed)}s | 預估剩餘: {eta_str}"
                     )
+                    sys.stdout.flush()
         except HttpError as e:
-            if e.resp.status in [500, 502, 503, 504]:
-                logger.warning(f"YouTube 伺服器臨時異常 ({e.resp.status})，5 秒後自動重試...")
+            consecutive_errors += 1
+            if e.resp.status in [500, 502, 503, 504] and consecutive_errors <= max_consecutive_errors:
+                logger.warning(f"YouTube 伺服器臨時異常 ({e.resp.status})，5 秒後自動重試 (第 {consecutive_errors}/{max_consecutive_errors} 次)...")
                 time.sleep(5)
             else:
-                logger.error(f"YouTube API 回傳錯誤: {e}")
+                logger.error(f"YouTube API 回傳不可恢復之錯誤: {e}")
                 raise
         except Exception as err:
-            logger.warning(f"網路連線異常，正在嘗試續傳: {err}")
+            consecutive_errors += 1
+            logger.warning(f"網路連線或串流讀取異常 (第 {consecutive_errors}/{max_consecutive_errors} 次): {err}")
+            if consecutive_errors > max_consecutive_errors:
+                logger.error("已達最大重試次數上限，上傳中止。")
+                raise
             time.sleep(5)
 
     video_id = response.get("id")

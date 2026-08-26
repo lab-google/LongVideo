@@ -50,6 +50,7 @@ jobs:
       - name: Stream Upload to YouTube (Zero-Disk)
         id: upload_step
         env:
+          PYTHONUNBUFFERED: "1"
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           VIDEO_FILENAME: ${{ github.event.inputs.video_filename }}
           PRIVACY_STATUS: ${{ github.event.inputs.privacy }}

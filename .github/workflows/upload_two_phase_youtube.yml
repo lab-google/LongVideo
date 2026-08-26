@@ -62,6 +62,7 @@ jobs:
 
       - name: Execute Two-Phase Upload
         env:
+          PYTHONUNBUFFERED: "1"
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           ACTION: ${{ github.event.inputs.action }}
           FILENAME: ${{ github.event.inputs.video_filename }}
