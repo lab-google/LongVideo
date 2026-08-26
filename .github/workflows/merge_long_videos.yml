@@ -1,0 +1,79 @@
+name: Merge & Upload Long Videos
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '選擇合成階梯目標'
+        required: true
+        default: '1-2'
+        type: choice
+        options:
+          - '1-2'
+          - '1-4'
+          - '1-8'
+          - '1-12'
+          - '1-23'
+          - 'all'
+      skip_upload:
+        description: '僅測試合成不發布 (Dry Run)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  merge_and_upload:
+    name: "Merge Target: ${{ github.event.inputs.target }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Free Disk Space
+        run: |
+          echo "=== 釋放 Runner 磁碟空間 ==="
+          df -h
+          sudo rm -rf /usr/share/dotnet || true
+          sudo rm -rf /usr/local/lib/android || true
+          sudo rm -rf /opt/ghc || true
+          sudo rm -rf /opt/hostedtoolcache/CodeQL || true
+          echo "=== 釋放後空間 ==="
+          df -h
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Execute Merge and Upload
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          ARGS="--target ${{ github.event.inputs.target }}"
+          if [ "${{ github.event.inputs.skip_upload }}" = "true" ]; then
+            ARGS="$ARGS --skip-upload"
+          fi
+          python -m src.main $ARGS
+
+      - name: Workflow Summary
+        if: always()
+        run: |
+          echo "### 🎬 LongVideo 合成與上傳執行完成" >> $GITHUB_STEP_SUMMARY
+          echo "- **執行目標**：\`${{ github.event.inputs.target }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **目標 Hugging Face Dataset**：[hub-google/LongVideo](https://huggingface.co/datasets/hub-google/LongVideo)" >> $GITHUB_STEP_SUMMARY

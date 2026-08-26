@@ -1,0 +1,65 @@
+# Environment & Secrets (絕對禁止提交)
+.env
+.env.*
+!.env.example
+*.env
+*.key
+*.pem
+*secret*
+*token*
+client_secret*.json
+google-credentials*.json
+
+# Media & Temporary Files
+*.mp4
+*.m4a
+*.wav
+*.mp3
+*.aac
+*.srt
+downloads/
+output/
+temp/
+tmp/
+*.tmp
+
+# Python Cache & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+ENV/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# IDE & OS Files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs & Hugging Face Cache
+*.log
+.cache/
+.pytest_cache/
