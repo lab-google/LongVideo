@@ -16,6 +16,19 @@ SOURCE_PREFIX = os.getenv("SOURCE_PREFIX", "有聲小說/大主宰")
 TARGET_DATASET = os.getenv("TARGET_DATASET", "hub-google/audiobook-archive")
 TARGET_FOLDER = os.getenv("TARGET_FOLDER", "LongVideo")
 
+# GitHub Settings
+GITHUB_REPO = os.getenv("GITHUB_REPO", "hub-google/LongVideo")
+GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "master")
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+
+# YouTube Settings
+YOUTUBE_DEFAULT_CHANNEL = "完結小說"
+YOUTUBE_SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube",
+    "https://www.googleapis.com/auth/youtube.force-ssl"
+]
+
 # Merge Targets Definition
 # Key -> (start_part, end_part)
 TARGETS = {
@@ -33,3 +46,4 @@ def format_video_name(start_part: int, end_part: int, duration_seconds: float) -
     """
     hours = round(duration_seconds / 3600)
     return f"第{start_part}-{end_part}部_{hours}小時.mp4"
+
