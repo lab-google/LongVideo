@@ -41,7 +41,8 @@ logger = logging.getLogger("youtube_uploader")
 class StreamingHttpIO(io.RawIOBase):
     """
     透過 HTTP Range 請求將遠端 Hugging Face 檔案封裝為 Python 流式可隨機存取之檔案物件 (file-like)。
-    支援 CDN Pre-signed URL 自動逾期刷新與斷線重試，硬碟佔用 0 MB。
+    內建 32MB 記憶體預讀快取（Read-Ahead Buffer），徹底消除底層 8KB 碎讀帶來的十幾萬次高頻 HTTP 請求，
+    並支援 CDN Pre-signed URL 自動逾期刷新與斷線重試，硬碟佔用 0 MB。
     """
     def __init__(self, url: str, token: Optional[str] = None, chunk_size: int = 32 * 1024 * 1024):
         self.resolve_url = url
@@ -55,6 +56,8 @@ class StreamingHttpIO(io.RawIOBase):
         self.direct_url = None
         self.total_size = 0
         self.position = 0
+        self.buffer = b""
+        self.buffer_start = 0
 
         self._refresh_direct_url(initial=True)
 
@@ -90,6 +93,9 @@ class StreamingHttpIO(io.RawIOBase):
         if self.total_size <= 0:
             raise ValueError(f"無法取得遠端檔案大小，伺服器回應長度: {self.total_size}")
 
+        self.buffer = b""
+        self.buffer_start = 0
+
         if initial:
             logger.info(f"遠端檔案大小確認: {self.total_size / (1024*1024*1024):.2f} GB ({self.total_size:,} bytes)")
         else:
@@ -121,43 +127,55 @@ class StreamingHttpIO(io.RawIOBase):
         return self.position
 
     def readinto(self, b) -> int:
-        """讀取指定長度的資料至 buffer b"""
+        """讀取指定長度的資料至 buffer b (具備 32MB 記憶體預讀快取機制)"""
         if self.position >= self.total_size:
             return 0
         
-        size = len(b)
-        end_pos = min(self.position + size - 1, self.total_size - 1)
-        range_header = {"Range": f"bytes={self.position}-{end_pos}"}
-        
-        max_retries = 5
-        for attempt in range(1, max_retries + 1):
-            try:
-                target_url = self.direct_url if self.direct_url else self.resolve_url
-                resp = self.session.get(target_url, headers=range_header, stream=True, timeout=60)
-                if resp.status_code in (200, 206):
-                    data = resp.content
-                    b[:len(data)] = data
-                    bytes_read = len(data)
-                    self.position += bytes_read
-                    return bytes_read
-                elif resp.status_code in (400, 401, 403, 404, 410):
-                    logger.warning(f"CDN 連結已逾期或無效 (HTTP {resp.status_code})，正在重新獲取新連結 (第 {attempt}/{max_retries} 次)...")
-                    self._refresh_direct_url()
-                    time.sleep(1)
-                else:
-                    raise IOError(f"HTTP Range 回應異常 (狀態碼 {resp.status_code}): {resp.text[:200]}")
-            except Exception as e:
-                logger.warning(f"串流讀取區塊失敗 (第 {attempt}/{max_retries} 次重試): {e}")
-                if attempt == max_retries:
-                    raise
-                if attempt >= 2:
-                    self._refresh_direct_url()
-                time.sleep(attempt * 2)
-        return 0
+        buf_offset = self.position - self.buffer_start
+        if not (0 <= buf_offset < len(self.buffer)):
+            fetch_size = max(self.chunk_size, len(b))
+            end_pos = min(self.position + fetch_size - 1, self.total_size - 1)
+            range_header = {"Range": f"bytes={self.position}-{end_pos}"}
+            
+            max_retries = 5
+            success = False
+            for attempt in range(1, max_retries + 1):
+                try:
+                    target_url = self.direct_url if self.direct_url else self.resolve_url
+                    resp = self.session.get(target_url, headers=range_header, stream=True, timeout=60)
+                    if resp.status_code in (200, 206):
+                        self.buffer = resp.content
+                        self.buffer_start = self.position
+                        buf_offset = 0
+                        success = True
+                        break
+                    elif resp.status_code in (400, 401, 403, 404, 410):
+                        logger.warning(f"CDN 連結已逾期或無效 (HTTP {resp.status_code})，正在重新獲取新連結 (第 {attempt}/{max_retries} 次)...")
+                        self._refresh_direct_url()
+                        time.sleep(1)
+                    else:
+                        raise IOError(f"HTTP Range 回應異常 (狀態碼 {resp.status_code}): {resp.text[:200]}")
+                except Exception as e:
+                    logger.warning(f"串流讀取區塊失敗 (第 {attempt}/{max_retries} 次重試): {e}")
+                    if attempt == max_retries:
+                        raise
+                    if attempt >= 2:
+                        self._refresh_direct_url()
+                    time.sleep(attempt * 2)
+            
+            if not success or not self.buffer:
+                return 0
+
+        available = len(self.buffer) - buf_offset
+        to_copy = min(len(b), available)
+        b[:to_copy] = self.buffer[buf_offset:buf_offset + to_copy]
+        self.position += to_copy
+        return to_copy
 
     def close(self):
         super().close()
         self.session.close()
+        self.buffer = b""
 
 
 def get_youtube_credentials() -> Credentials:
