@@ -35,7 +35,7 @@ from src.youtube_stream_uploader import (
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
 logger = logging.getLogger("two_phase_uploader")
 
-CHUNK_SIZE = 16 * 1024 * 1024  # 16 MB (必須為 256KB 的整數倍)
+CHUNK_SIZE = 32 * 1024 * 1024  # 32 MB (必須為 256KB 的整數倍，提升雲端吞吐量)
 
 
 def init_resumable_session(

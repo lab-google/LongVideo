@@ -89,6 +89,9 @@ class LongVideoGUIApp:
         self.current_workflow_type: str = "standard"  # standard, two_phase_pause, two_phase_resume
         self.is_monitoring: bool = False
         self.latest_youtube_url: str = ""
+        self.latest_run_url: str = ""
+        self.monitor_start_time: float = 0.0
+        self.current_run_status: str = "idle"
 
         self._setup_style()
         self._build_ui()
@@ -118,6 +121,8 @@ class LongVideoGUIApp:
         style.map("Accent.TButton", background=[("active", "#74b9ff")])
         style.configure("Success.TButton", font=("Microsoft JhengHei", 10, "bold"), background="#00b894", foreground="white")
         style.map("Success.TButton", background=[("active", "#55efc4")])
+        style.configure("Info.TButton", font=("Microsoft JhengHei", 10, "bold"), background="#6c5ce7", foreground="white")
+        style.map("Info.TButton", background=[("active", "#a29bfe")])
         style.configure("Warning.TButton", font=("Microsoft JhengHei", 9, "bold"), background="#e17055", foreground="white")
         style.map("Warning.TButton", background=[("active", "#fab1a0")])
 
@@ -264,7 +269,16 @@ class LongVideoGUIApp:
             style="Accent.TButton",
             command=self.start_cloud_upload
         )
-        self.btn_upload.pack(side=tk.LEFT, padx=(0, 12))
+        self.btn_upload.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.btn_open_actions = ttk.Button(
+            action_bar,
+            text="📊 查看雲端即時進度",
+            style="Info.TButton",
+            command=self.open_actions_link,
+            state=tk.DISABLED
+        )
+        self.btn_open_actions.pack(side=tk.LEFT, padx=(0, 8))
 
         self.btn_open_yt = ttk.Button(
             action_bar,
@@ -273,7 +287,7 @@ class LongVideoGUIApp:
             command=self.open_youtube_link,
             state=tk.DISABLED
         )
-        self.btn_open_yt.pack(side=tk.LEFT, padx=(0, 12))
+        self.btn_open_yt.pack(side=tk.LEFT, padx=(0, 10))
 
         self.lbl_status = ttk.Label(action_bar, textvariable=self.status_var, style="Status.TLabel")
         self.lbl_status.pack(side=tk.LEFT)
@@ -892,8 +906,30 @@ class LongVideoGUIApp:
 
     # ── 輪詢監控 Run 狀態 ──
 
+    def open_actions_link(self):
+        """開啟 GitHub Actions 執行記錄頁面"""
+        if self.latest_run_url:
+            webbrowser.open(self.latest_run_url)
+        else:
+            messagebox.showinfo("提示", "目前尚無正在執行或已記錄的雲端工作流。")
+
     def _start_run_monitoring(self, workflow_file: str):
         self.is_monitoring = True
+        self.monitor_start_time = time.time()
+        self.current_run_status = "queued"
+
+        # 啟動每秒即時秒數計時器
+        def tick_timer():
+            if self.is_monitoring:
+                elapsed = int(time.time() - self.monitor_start_time)
+                mins, secs = divmod(elapsed, 60)
+                if self.current_run_status == "in_progress":
+                    self.status_var.set(f"⚡ 雲端串流中 (已耗時 {mins:02d}:{secs:02d} ｜ 點擊「即時進度」)")
+                elif self.current_run_status == "queued":
+                    self.status_var.set(f"⏳ 雲端伺服器排隊中 ({mins:02d}:{secs:02d})...")
+                self.root.after(1000, tick_timer)
+
+        self.root.after(1000, tick_timer)
 
         def monitor_worker():
             headers = {
@@ -901,9 +937,10 @@ class LongVideoGUIApp:
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28"
             }
-            runs_url = f"https://api.github.com/repos/{self.github_repo}/actions/workflows/{workflow_file}/runs?per_page=1"
+            runs_url = f"https://api.github.com/repos/{self.github_repo}/actions/workflows/{workflow_file}/runs?per_page=3"
             
             run_id = None
+            last_status = ""
             while self.is_monitoring:
                 try:
                     resp = requests.get(runs_url, headers=headers, timeout=20)
@@ -911,33 +948,46 @@ class LongVideoGUIApp:
                         data = resp.json()
                         runs = data.get("workflow_runs", [])
                         if runs:
-                            latest_run = runs[0]
-                            run_id = latest_run["id"]
-                            status = latest_run["status"]
-                            conclusion = latest_run.get("conclusion")
-                            html_url = latest_run["html_url"]
+                            target_run = None
+                            for r in runs:
+                                if r.get("status") in ("queued", "in_progress"):
+                                    target_run = r
+                                    break
+                            if not target_run:
+                                target_run = runs[0]
 
-                            self.root.after(0, lambda s=status, c=conclusion, u=html_url: self._update_run_status(s, c, u))
+                            run_id = target_run["id"]
+                            status = target_run["status"]
+                            conclusion = target_run.get("conclusion")
+                            html_url = target_run["html_url"]
+
+                            self.latest_run_url = html_url
+                            self.current_run_status = status
+
+                            self.root.after(0, lambda s=status, c=conclusion, u=html_url, ls=last_status: self._update_run_status(s, c, u, ls))
+                            last_status = status
 
                             if status == "completed":
                                 self.root.after(0, lambda c=conclusion, r=run_id: self._on_run_completed(c, r))
                                 break
                     
-                    time.sleep(6)
+                    time.sleep(5)
                 except Exception as poll_err:
                     self.root.after(0, lambda e=poll_err: self.log(f"⚠️ 輪詢狀態警告: {e}"))
-                    time.sleep(6)
+                    time.sleep(5)
 
         threading.Thread(target=monitor_worker, daemon=True).start()
 
-    def _update_run_status(self, status: str, conclusion: Optional[str], html_url: str):
-        if status == "in_progress":
-            self.status_var.set(f"雲端串流執行中 (In Progress)...")
-            self.log(f"⚡ GitHub Actions 正在執行中... [Run: {html_url}]")
-        elif status == "queued":
-            self.status_var.set(f"雲端伺服器排隊中 (Queued)...")
-        elif status == "completed":
-            self.status_var.set(f"雲端執行完成 ({conclusion})")
+    def _update_run_status(self, status: str, conclusion: Optional[str], html_url: str, last_status: str):
+        self.btn_open_actions.config(state=tk.NORMAL)
+        if status != last_status:
+            if status == "in_progress":
+                self.log(f"⚡ GitHub Actions 雲端任務已開始執行！[網址: {html_url}]")
+                self.log(f"💡 提示：長影片體積較大，雲端串流至 YouTube 需時約數分鐘至數十分鐘，可隨時點擊【📊 查看雲端即時進度】在瀏覽器即時查看傳輸進度！")
+            elif status == "queued":
+                self.log(f"⏳ GitHub Actions 正在等待雲端伺服器啟動... [Run: {html_url}]")
+            elif status == "completed":
+                self.log(f"🏁 GitHub Actions 雲端執行完成 ({conclusion})。")
 
     def _on_run_completed(self, conclusion: Optional[str], run_id: int):
         self.btn_upload.config(state=tk.NORMAL)
@@ -945,12 +995,13 @@ class LongVideoGUIApp:
         self.is_monitoring = False
 
         if conclusion == "success":
+            self.status_var.set("🎉 雲端執行成功！正在解析產出...")
             self.log(f"🎉 雲端工作流執行成功！正在解析產出資料...")
             self._fetch_workflow_output(run_id)
         else:
             self.log(f"❌ 雲端工作流執行結果：{conclusion}")
             self.status_var.set(f"❌ 執行失敗 ({conclusion})")
-            messagebox.showerror("執行失敗", f"GitHub Actions 執行失敗 ({conclusion})，請檢查雲端日誌。")
+            messagebox.showerror("執行失敗", f"GitHub Actions 執行失敗 ({conclusion})，請點擊「📊 查看雲端即時進度」檢查雲端日誌。")
 
     def _fetch_workflow_output(self, run_id: int):
         """從 Run Logs 擷取輸出（Session State 或 YouTube Video URL）"""
