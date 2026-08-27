@@ -35,6 +35,16 @@ on:
         required: false
         type: string
         default: ''
+      delay_hours:
+        description: '[Phase 1 專用] 目標續傳等待小時數 (預設: 24)'
+        required: false
+        type: string
+        default: '24'
+      delay_minutes:
+        description: '[Phase 1 專用] 目標續傳等待分鐘數 (預設: 0)'
+        required: false
+        type: string
+        default: '0'
 
 permissions:
   contents: read
@@ -69,6 +79,8 @@ jobs:
           PRIVACY: ${{ github.event.inputs.privacy }}
           TITLE: ${{ github.event.inputs.custom_title }}
           SESSION_URL: ${{ github.event.inputs.upload_session_url }}
+          DELAY_HOURS: ${{ github.event.inputs.delay_hours || '24' }}
+          DELAY_MINUTES: ${{ github.event.inputs.delay_minutes || '0' }}
           YOUTUBE_CLIENT_ID_1: ${{ secrets.YOUTUBE_CLIENT_ID_1 }}
           YOUTUBE_CLIENT_SECRET_1: ${{ secrets.YOUTUBE_CLIENT_SECRET_1 }}
           YOUTUBE_REFRESH_TOKEN_1: ${{ secrets.YOUTUBE_REFRESH_TOKEN_1 }}
@@ -106,7 +118,7 @@ jobs:
           set -eo pipefail
 
           if [ "$ACTION" = "pause_at_98" ]; then
-            CMD_ARGS=(--action pause --filename "$FILENAME" --pause-pct 98 --privacy "$PRIVACY")
+            CMD_ARGS=(--action pause --filename "$FILENAME" --pause-pct 98 --privacy "$PRIVACY" --delay-hours "$DELAY_HOURS" --delay-minutes "$DELAY_MINUTES")
             if [ -n "$TITLE" ]; then
               CMD_ARGS+=(--title "$TITLE")
             fi

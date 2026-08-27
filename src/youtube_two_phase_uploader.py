@@ -123,6 +123,8 @@ def query_upload_status(creds: Credentials, upload_url: str, total_size: int) ->
 def start_phase_1_upload(
     video_filename: str,
     pause_pct: float = 98.0,
+    delay_hours: float = 24.0,
+    delay_minutes: float = 0.0,
     privacy: str = "public",
     custom_title: Optional[str] = None,
     dataset: str = TARGET_DATASET,
@@ -224,7 +226,10 @@ def start_phase_1_upload(
     stream_io.close()
 
     now = datetime.now(timezone.utc)
-    resume_target = now + timedelta(hours=24)
+    resume_target = now + timedelta(hours=delay_hours, minutes=delay_minutes)
+
+    tw_tz = timezone(timedelta(hours=8))
+    tw_resume_time = resume_target.astimezone(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
     session_state = {
         "status": "paused_at_98",
@@ -251,7 +256,7 @@ def start_phase_1_upload(
     logger.info("=" * 60)
     logger.info("⏸ 【階段一完成】已精準上傳至 98% 並主動暫停！")
     logger.info(f"已傳送: {uploaded_bytes / (1024**3):.2f} GB ({session_state['progress_pct']}%)")
-    logger.info(f"預計 24 小時後續傳時間 (UTC): {session_state['target_resume_at']}")
+    logger.info(f"預計續傳時間 (台灣時間): {tw_resume_time} (UTC: {session_state['target_resume_at']})")
     logger.info("=" * 60)
 
     print(f"SESSION_STATE_JSON={json.dumps(session_state, ensure_ascii=False)}")
@@ -386,6 +391,8 @@ def main():
     parser.add_argument("--pause-pct", type=float, default=98.0, help="[Phase 1 專用] 暫停之百分比門檻 (預設 98)")
     parser.add_argument("--privacy", choices=["public", "unlisted", "private"], default="public", help="發布隱私權限")
     parser.add_argument("--title", default="", help="自訂標題 (選填)")
+    parser.add_argument("--delay-hours", type=float, default=24.0, help="目標續傳等待之小時數 (預設 24)")
+    parser.add_argument("--delay-minutes", type=float, default=0.0, help="目標續傳等待之分鐘數 (預設 0)")
     parser.add_argument("--dataset", default=TARGET_DATASET, help="Hugging Face 資料集名稱")
     parser.add_argument("--folder", default=TARGET_FOLDER, help="資料集內資料夾路徑")
     parser.add_argument("--state-file", default="upload_session_state.json", help="Session 狀態儲存路徑")
@@ -396,6 +403,8 @@ def main():
         start_phase_1_upload(
             video_filename=args.filename,
             pause_pct=args.pause_pct,
+            delay_hours=args.delay_hours,
+            delay_minutes=args.delay_minutes,
             privacy=args.privacy,
             custom_title=args.title if args.title else None,
             dataset=args.dataset,

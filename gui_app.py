@@ -2,11 +2,12 @@
 gui_app.py — LongVideo 桌面控制台與 YouTube 雲端串流上傳中心
 支援模式：
 1. 標準模式：一次性直接串流發布 (0% -> 100%)
-2. 兩階段極限測試模式：串流上傳至 98% 暫停並保存 Session，24 小時後接續完成剩餘 2% 上傳
+2. 兩階段極限測試模式：串流上傳至 98% 暫停並保存 Session，指定時間後接續完成剩餘 2% 上傳
 """
 
 import os
 import sys
+import re
 import json
 import time
 import urllib.parse
@@ -14,6 +15,7 @@ import webbrowser
 import threading
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any, Optional
+from concurrent.futures import ThreadPoolExecutor
 import requests
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext
@@ -32,14 +34,37 @@ from src.config import (
 from src.youtube_stream_uploader import format_default_metadata
 
 SESSIONS_FILE = os.path.join(BASE_DIR, "resumable_sessions.json")
+TW_TZ = timezone(timedelta(hours=8))
+
+
+def to_tw_time_str(dt_or_str: Optional[Any], fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
+    """將 ISO 日期字串或 datetime 物件轉換為台灣時間 (UTC+8) 格式字串"""
+    if not dt_or_str:
+        return "--"
+    try:
+        if isinstance(dt_or_str, str):
+            s = dt_or_str.strip().replace("Z", "+00:00")
+            dt = datetime.fromisoformat(s)
+        elif isinstance(dt_or_str, datetime):
+            dt = dt_or_str
+        else:
+            return str(dt_or_str)
+
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+
+        tw_dt = dt.astimezone(TW_TZ)
+        return tw_dt.strftime(fmt)
+    except Exception:
+        return str(dt_or_str)[:19].replace("T", " ")
 
 
 class LongVideoGUIApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("🎬 LongVideo 控制台 ｜ 雲端 YouTube 上傳中心")
-        self.root.geometry("1020x860")
-        self.root.minsize(900, 750)
+        self.root.geometry("1040x740")
+        self.root.minsize(920, 580)
 
         # 狀態變數
         self.hf_token = HF_TOKEN
@@ -54,6 +79,8 @@ class LongVideoGUIApp:
 
         self.selected_file_var = tk.StringVar(value="")
         self.upload_mode_var = tk.StringVar(value="standard")  # standard 或 two_phase
+        self.delay_hours_var = tk.StringVar(value="24")
+        self.delay_mins_var = tk.StringVar(value="0")
         self.privacy_var = tk.StringVar(value="public")
         self.custom_title_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="就緒")
@@ -66,9 +93,10 @@ class LongVideoGUIApp:
         self._setup_style()
         self._build_ui()
         
-        # 啟動時背景非同步載入 Hugging Face 檔案清單與啟動倒數定時器
+        # 啟動時背景非同步載入 Hugging Face 檔案清單、渲染表格、啟動倒數計時並同步雲端進度
         self.root.after(200, self.refresh_hf_files_async)
         self.root.after(500, self._render_sessions_tree)
+        self.root.after(1200, self.sync_cloud_progress_async)
         self._schedule_countdown_tick()
 
     def _setup_style(self):
@@ -79,49 +107,73 @@ class LongVideoGUIApp:
         self.root.configure(bg=BG_COLOR)
         
         style.configure("TLabel", background=BG_COLOR, font=("Microsoft JhengHei", 10))
-        style.configure("Header.TLabel", font=("Microsoft JhengHei", 11, "bold"), foreground="#2d3436")
-        style.configure("Title.TLabel", font=("Microsoft JhengHei", 14, "bold"), foreground="#0984e3")
-        style.configure("Channel.TLabel", font=("Microsoft JhengHei", 10, "bold"), foreground="#d63031")
+        style.configure("Header.TLabel", font=("Microsoft JhengHei", 10, "bold"), foreground="#2d3436")
+        style.configure("Title.TLabel", font=("Microsoft JhengHei", 13, "bold"), foreground="#0984e3")
+        style.configure("Channel.TLabel", font=("Microsoft JhengHei", 9, "bold"), foreground="#d63031")
         style.configure("Status.TLabel", font=("Microsoft JhengHei", 10, "bold"), foreground="#00b894")
         
         style.configure("TRadiobutton", background=BG_COLOR, font=("Microsoft JhengHei", 10))
-        style.configure("TButton", font=("Microsoft JhengHei", 10, "bold"), padding=6)
+        style.configure("TButton", font=("Microsoft JhengHei", 10, "bold"), padding=5)
         style.configure("Accent.TButton", font=("Microsoft JhengHei", 11, "bold"), background="#0984e3", foreground="white")
         style.map("Accent.TButton", background=[("active", "#74b9ff")])
-        style.configure("Success.TButton", font=("Microsoft JhengHei", 11, "bold"), background="#00b894", foreground="white")
+        style.configure("Success.TButton", font=("Microsoft JhengHei", 10, "bold"), background="#00b894", foreground="white")
         style.map("Success.TButton", background=[("active", "#55efc4")])
-        style.configure("Warning.TButton", font=("Microsoft JhengHei", 10, "bold"), background="#e17055", foreground="white")
+        style.configure("Warning.TButton", font=("Microsoft JhengHei", 9, "bold"), background="#e17055", foreground="white")
         style.map("Warning.TButton", background=[("active", "#fab1a0")])
 
-        style.configure("TLabelframe", background=BG_COLOR, padding=10)
+        style.configure("TLabelframe", background=BG_COLOR, padding=8)
         style.configure("TLabelframe.Label", background=BG_COLOR, font=("Microsoft JhengHei", 10, "bold"), foreground="#2d3436")
-        style.configure("Treeview.Heading", font=("Microsoft JhengHei", 10, "bold"))
-        style.configure("Treeview", font=("Microsoft JhengHei", 9), rowheight=24)
+        style.configure("Treeview.Heading", font=("Microsoft JhengHei", 9, "bold"))
+        style.configure("Treeview", font=("Microsoft JhengHei", 9), rowheight=22)
 
     def _build_ui(self):
-        main_frame = ttk.Frame(self.root, padding="12")
-        main_frame.pack(fill=tk.BOTH, expand=True)
+        # ── 建立外層畫布與捲軸容器，支援全視窗上下捲動與滑鼠滾輪 ──
+        container = ttk.Frame(self.root)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        self.canvas = tk.Canvas(container, borderwidth=0, highlightthickness=0, bg="#f8f9fa")
+        self.main_scrollbar = ttk.Scrollbar(container, orient="vertical", command=self.canvas.yview)
+        
+        main_frame = ttk.Frame(self.canvas, padding="10")
+        self.canvas_window_id = self.canvas.create_window((0, 0), window=main_frame, anchor="nw")
+
+        def _on_frame_configure(event):
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+        def _on_canvas_configure(event):
+            # 自動保持內容寬度與視窗畫布同寬
+            self.canvas.itemconfig(self.canvas_window_id, width=event.width)
+
+        main_frame.bind("<Configure>", _on_frame_configure)
+        self.canvas.bind("<Configure>", _on_canvas_configure)
+        self.canvas.configure(yscrollcommand=self.main_scrollbar.set)
+
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.main_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        # ── 綁定全域滑鼠滾輪 ──
+        self.root.bind_all("<MouseWheel>", self._on_global_mousewheel)
 
         # ── 頂部標題區 ──
         header_frame = ttk.Frame(main_frame)
-        header_frame.pack(fill=tk.X, pady=(0, 8))
+        header_frame.pack(fill=tk.X, pady=(0, 6))
         
         title_subframe = ttk.Frame(header_frame)
         title_subframe.pack(side=tk.LEFT)
         ttk.Label(title_subframe, text="🎬 LongVideo 雲端 YouTube 上傳中心", style="Title.TLabel").pack(anchor=tk.W)
-        ttk.Label(title_subframe, text=f"目標發布頻道：【{YOUTUBE_DEFAULT_CHANNEL}】（記憶體串流 0 負擔 ｜ 支援 98% 暫停 + 24h 斷點續傳）", style="Channel.TLabel").pack(anchor=tk.W)
+        ttk.Label(title_subframe, text=f"目標發布頻道：【{YOUTUBE_DEFAULT_CHANNEL}】（記憶體串流 0 負擔 ｜ 支援 98% 暫停 + 斷點續傳）", style="Channel.TLabel").pack(anchor=tk.W)
 
         repo_info_frame = ttk.Frame(header_frame)
         repo_info_frame.pack(side=tk.RIGHT)
-        ttk.Label(repo_info_frame, text=f"HF: {self.target_dataset}/{self.target_folder}", font=("Consolas", 9), foreground="#636e72").pack(anchor=tk.E)
-        ttk.Label(repo_info_frame, text=f"GitHub: {self.github_repo}", font=("Consolas", 9), foreground="#636e72").pack(anchor=tk.E)
+        ttk.Label(repo_info_frame, text=f"HF: {self.target_dataset}/{self.target_folder}", font=("Consolas", 8), foreground="#636e72").pack(anchor=tk.E)
+        ttk.Label(repo_info_frame, text=f"GitHub: {self.github_repo}", font=("Consolas", 8), foreground="#636e72").pack(anchor=tk.E)
 
         # ── 區塊 1: Hugging Face 已合成影片清單 ──
         sec1 = ttk.LabelFrame(main_frame, text="1. 選擇要上傳的長影片 (Hugging Face 倉庫)")
-        sec1.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        sec1.pack(fill=tk.X, pady=(0, 6))
 
         list_tool_frame = ttk.Frame(sec1)
-        list_tool_frame.pack(fill=tk.X, pady=(0, 4))
+        list_tool_frame.pack(fill=tk.X, pady=(0, 3))
         
         self.lbl_hf_count = ttk.Label(list_tool_frame, text="正在掃描遠端檔案清單...", style="Header.TLabel")
         self.lbl_hf_count.pack(side=tk.LEFT)
@@ -129,18 +181,18 @@ class LongVideoGUIApp:
         self.btn_refresh = ttk.Button(list_tool_frame, text="🔄 重新整理清單", command=self.refresh_hf_files_async)
         self.btn_refresh.pack(side=tk.RIGHT)
 
-        # 表格檢視
+        # 表格檢視 (固定高度 4 列，精簡不佔空間)
         columns = ("filename", "size", "duration", "updated")
-        self.tree = ttk.Treeview(sec1, columns=columns, show="headings", height=5, selectmode="browse")
+        self.tree = ttk.Treeview(sec1, columns=columns, show="headings", height=4, selectmode="browse")
         self.tree.heading("filename", text="影片檔名", anchor=tk.W)
         self.tree.heading("size", text="檔案大小", anchor=tk.CENTER)
         self.tree.heading("duration", text="時長標示", anchor=tk.CENTER)
-        self.tree.heading("updated", text="最後更新時間", anchor=tk.CENTER)
+        self.tree.heading("updated", text="最後更新 (台灣時間)", anchor=tk.CENTER)
 
         self.tree.column("filename", width=380, anchor=tk.W)
-        self.tree.column("size", width=120, anchor=tk.CENTER)
-        self.tree.column("duration", width=120, anchor=tk.CENTER)
-        self.tree.column("updated", width=180, anchor=tk.CENTER)
+        self.tree.column("size", width=110, anchor=tk.CENTER)
+        self.tree.column("duration", width=110, anchor=tk.CENTER)
+        self.tree.column("updated", width=160, anchor=tk.CENTER)
 
         tree_scroll = ttk.Scrollbar(sec1, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=tree_scroll.set)
@@ -151,12 +203,12 @@ class LongVideoGUIApp:
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
         self.tree.bind("<Double-1>", lambda e: self._on_tree_select())
 
-        # ── 區塊 2: YouTube 上傳設定與模式選擇 ──
-        sec2 = ttk.LabelFrame(main_frame, text="2. YouTube 上傳參數與發布模式")
-        sec2.pack(fill=tk.X, pady=(0, 8))
+        # ── 區塊 2: YouTube 上傳設定與發布操作 ──
+        sec2 = ttk.LabelFrame(main_frame, text="2. YouTube 上傳參數與發布操作")
+        sec2.pack(fill=tk.X, pady=(0, 6))
 
         row_mode = ttk.Frame(sec2)
-        row_mode.pack(fill=tk.X, pady=3)
+        row_mode.pack(fill=tk.X, pady=2)
         ttk.Label(row_mode, text="發布模式：", style="Header.TLabel", width=10).pack(side=tk.LEFT)
         ttk.Radiobutton(
             row_mode, text="🔘 一次性直接發布 (0% ➔ 100% 一次完成)",
@@ -164,13 +216,29 @@ class LongVideoGUIApp:
             command=self._on_mode_change
         ).pack(side=tk.LEFT, padx=(0, 20))
         ttk.Radiobutton(
-            row_mode, text="⏸ 極限測試兩階段 (0% ➔ 98% 暫停，24 小時後續傳 2%)",
+            row_mode, text="⏸ 極限測試兩階段 (0% ➔ 98% 暫停，指定時間後續傳 2%)",
             variable=self.upload_mode_var, value="two_phase",
             command=self._on_mode_change
         ).pack(side=tk.LEFT)
 
+        # 兩階段自訂等待時間輸入行 (小時、分鐘)
+        row_delay = ttk.Frame(sec2)
+        row_delay.pack(fill=tk.X, pady=2)
+        ttk.Label(row_delay, text="續傳等待：", style="Header.TLabel", width=10).pack(side=tk.LEFT)
+        
+        self.entry_delay_hours = ttk.Entry(row_delay, textvariable=self.delay_hours_var, width=6, justify=tk.CENTER)
+        self.entry_delay_hours.pack(side=tk.LEFT, padx=(0, 3))
+        ttk.Label(row_delay, text="小時", font=("Microsoft JhengHei", 9)).pack(side=tk.LEFT, padx=(0, 8))
+
+        self.entry_delay_mins = ttk.Entry(row_delay, textvariable=self.delay_mins_var, width=6, justify=tk.CENTER)
+        self.entry_delay_mins.pack(side=tk.LEFT, padx=(0, 3))
+        ttk.Label(row_delay, text="分鐘 後接續傳送剩餘 2% (兩階段模式生效，預設 24 小時 0 分鐘)", font=("Microsoft JhengHei", 9), foreground="#636e72").pack(side=tk.LEFT)
+
+        self.entry_delay_hours.config(state=tk.DISABLED)
+        self.entry_delay_mins.config(state=tk.DISABLED)
+
         row1 = ttk.Frame(sec2)
-        row1.pack(fill=tk.X, pady=3)
+        row1.pack(fill=tk.X, pady=2)
         ttk.Label(row1, text="已選影片：", style="Header.TLabel", width=10).pack(side=tk.LEFT)
         self.entry_selected = ttk.Entry(row1, textvariable=self.selected_file_var, font=("Microsoft JhengHei", 9, "bold"), state="readonly")
         self.entry_selected.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 15))
@@ -180,27 +248,63 @@ class LongVideoGUIApp:
         privacy_combo.pack(side=tk.LEFT)
 
         row2 = ttk.Frame(sec2)
-        row2.pack(fill=tk.X, pady=3)
+        row2.pack(fill=tk.X, pady=2)
         ttk.Label(row2, text="影片標題：", style="Header.TLabel", width=10).pack(side=tk.LEFT)
         self.entry_title = ttk.Entry(row2, textvariable=self.custom_title_var, font=("Microsoft JhengHei", 9))
         self.entry_title.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
         ttk.Button(row2, text="自動產生標題", command=self._auto_fill_title).pack(side=tk.RIGHT)
 
-        # ── 區塊 3: 暫停中任務與 24 小時續傳管理面板 ──
-        self.sec_sessions = ttk.LabelFrame(main_frame, text="3. 暫停中任務與 24 小時續傳管理器 (Pending Resumable Sessions)")
-        self.sec_sessions.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        # ── 核心操作按鈕行 ──
+        action_bar = ttk.Frame(sec2)
+        action_bar.pack(fill=tk.X, pady=(6, 2))
+
+        self.btn_upload = ttk.Button(
+            action_bar,
+            text="🚀 啟動標準上傳 (0% ➔ 100% 一次完成)",
+            style="Accent.TButton",
+            command=self.start_cloud_upload
+        )
+        self.btn_upload.pack(side=tk.LEFT, padx=(0, 12))
+
+        self.btn_open_yt = ttk.Button(
+            action_bar,
+            text="🌐 開啟 YouTube 影片",
+            style="Success.TButton",
+            command=self.open_youtube_link,
+            state=tk.DISABLED
+        )
+        self.btn_open_yt.pack(side=tk.LEFT, padx=(0, 12))
+
+        self.lbl_status = ttk.Label(action_bar, textvariable=self.status_var, style="Status.TLabel")
+        self.lbl_status.pack(side=tk.LEFT)
+
+        # ── 區塊 3: 任務與續傳管理器 ──
+        self.sec_sessions = ttk.LabelFrame(main_frame, text="3. 任務與續傳管理器 (Resumable Sessions)")
+        self.sec_sessions.pack(fill=tk.X, pady=(0, 6))
 
         sess_tool_frame = ttk.Frame(self.sec_sessions)
-        sess_tool_frame.pack(fill=tk.X, pady=(0, 4))
+        sess_tool_frame.pack(fill=tk.X, pady=(0, 3))
         
-        self.lbl_sess_info = ttk.Label(sess_tool_frame, text="目前尚無處於 98% 暫停狀態的任務", font=("Microsoft JhengHei", 9))
+        self.lbl_sess_info = ttk.Label(sess_tool_frame, text="正在載入任務進度...", font=("Microsoft JhengHei", 9))
         self.lbl_sess_info.pack(side=tk.LEFT)
+
+        self.btn_refresh_sessions = ttk.Button(
+            sess_tool_frame, text="🔄 更新進度",
+            command=self.sync_cloud_progress_async
+        )
+        self.btn_refresh_sessions.pack(side=tk.RIGHT, padx=(5, 0))
 
         self.btn_resume_phase2 = ttk.Button(
             sess_tool_frame, text="⚡ 發動 Phase 2 續傳 (完成剩餘 2%)",
             style="Success.TButton", command=self.start_phase_2_resume, state=tk.DISABLED
         )
         self.btn_resume_phase2.pack(side=tk.RIGHT, padx=(5, 0))
+
+        self.btn_open_session_yt = ttk.Button(
+            sess_tool_frame, text="🌐 開啟 YouTube 影片",
+            style="Accent.TButton", command=self.open_selected_session_yt, state=tk.DISABLED
+        )
+        self.btn_open_session_yt.pack(side=tk.RIGHT, padx=(5, 0))
 
         self.btn_delete_session = ttk.Button(
             sess_tool_frame, text="🗑️ 清除選取紀錄",
@@ -212,16 +316,16 @@ class LongVideoGUIApp:
         self.tree_sessions = ttk.Treeview(self.sec_sessions, columns=sess_columns, show="headings", height=4, selectmode="browse")
         self.tree_sessions.heading("filename", text="影片檔名", anchor=tk.W)
         self.tree_sessions.heading("progress", text="進度", anchor=tk.CENTER)
-        self.tree_sessions.heading("paused_at", text="暫停時間 (UTC)", anchor=tk.CENTER)
-        self.tree_sessions.heading("target_resume", text="目標續傳時間", anchor=tk.CENTER)
-        self.tree_sessions.heading("countdown", text="24小時倒數狀態", anchor=tk.CENTER)
+        self.tree_sessions.heading("paused_at", text="暫停時間 (台灣時間)", anchor=tk.CENTER)
+        self.tree_sessions.heading("target_resume", text="目標續傳時間 (台灣時間)", anchor=tk.CENTER)
+        self.tree_sessions.heading("countdown", text="續傳倒數狀態", anchor=tk.CENTER)
         self.tree_sessions.heading("status", text="狀態", anchor=tk.CENTER)
 
-        self.tree_sessions.column("filename", width=260, anchor=tk.W)
-        self.tree_sessions.column("progress", width=80, anchor=tk.CENTER)
-        self.tree_sessions.column("paused_at", width=140, anchor=tk.CENTER)
-        self.tree_sessions.column("target_resume", width=140, anchor=tk.CENTER)
-        self.tree_sessions.column("countdown", width=180, anchor=tk.CENTER)
+        self.tree_sessions.column("filename", width=250, anchor=tk.W)
+        self.tree_sessions.column("progress", width=70, anchor=tk.CENTER)
+        self.tree_sessions.column("paused_at", width=145, anchor=tk.CENTER)
+        self.tree_sessions.column("target_resume", width=145, anchor=tk.CENTER)
+        self.tree_sessions.column("countdown", width=160, anchor=tk.CENTER)
         self.tree_sessions.column("status", width=90, anchor=tk.CENTER)
 
         sess_scroll = ttk.Scrollbar(self.sec_sessions, orient="vertical", command=self.tree_sessions.yview)
@@ -231,43 +335,37 @@ class LongVideoGUIApp:
         sess_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
         self.tree_sessions.bind("<<TreeviewSelect>>", self._on_session_tree_select)
+        self.tree_sessions.bind("<Double-1>", lambda e: self.open_selected_session_yt())
 
         # ── 區塊 4: 雲端執行與即時進度 ──
         sec4 = ttk.LabelFrame(main_frame, text="4. 雲端執行狀態與即時日誌")
         sec4.pack(fill=tk.BOTH, expand=True)
 
-        action_bar = ttk.Frame(sec4)
-        action_bar.pack(fill=tk.X, pady=(0, 6))
-
-        self.btn_upload = ttk.Button(
-            action_bar,
-            text="🚀 啟動標準上傳 (0% ➔ 100% 一次完成)",
-            style="Accent.TButton",
-            command=self.start_cloud_upload
-        )
-        self.btn_upload.pack(side=tk.LEFT, padx=(0, 15))
-
-        self.btn_open_yt = ttk.Button(
-            action_bar,
-            text="🌐 開啟 YouTube 影片",
-            style="Success.TButton",
-            command=self.open_youtube_link,
-            state=tk.DISABLED
-        )
-        self.btn_open_yt.pack(side=tk.LEFT, padx=(0, 15))
-
-        self.lbl_status = ttk.Label(action_bar, textvariable=self.status_var, style="Status.TLabel")
-        self.lbl_status.pack(side=tk.LEFT)
-
         # 日誌終端
         self.log_text = scrolledtext.ScrolledText(
-            sec4, height=7, background="#1e1e1e", foreground="#dcdcdc", font=("Consolas", 9)
+            sec4, height=6, background="#1e1e1e", foreground="#dcdcdc", font=("Consolas", 9)
         )
         self.log_text.pack(fill=tk.BOTH, expand=True)
 
+    def _on_global_mousewheel(self, event):
+        """全域滑鼠滾輪支援，智慧判斷焦點捲動"""
+        try:
+            w = event.widget
+            if isinstance(w, (tk.Text, scrolledtext.ScrolledText)):
+                w.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            elif "treeview" in str(w).lower():
+                w.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            else:
+                self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        except Exception:
+            try:
+                self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            except Exception:
+                pass
+
     def log(self, msg: str):
-        """將訊息寫入 GUI 日誌視窗"""
-        timestamp = datetime.now().strftime("%H:%M:%S")
+        """將訊息寫入 GUI 日誌視窗 (顯示台灣時間)"""
+        timestamp = datetime.now(TW_TZ).strftime("%H:%M:%S")
         self.log_text.insert(tk.END, f"[{timestamp}] {msg}\n")
         self.log_text.see(tk.END)
 
@@ -275,8 +373,12 @@ class LongVideoGUIApp:
         mode = self.upload_mode_var.get()
         if mode == "standard":
             self.btn_upload.config(text="🚀 啟動標準上傳 (0% ➔ 100% 一次完成)")
+            self.entry_delay_hours.config(state=tk.DISABLED)
+            self.entry_delay_mins.config(state=tk.DISABLED)
         else:
             self.btn_upload.config(text="⏸ 啟動 Phase 1 上傳 (0% ➔ 98% 暫停)")
+            self.entry_delay_hours.config(state=tk.NORMAL)
+            self.entry_delay_mins.config(state=tk.NORMAL)
 
     def _on_tree_select(self, event=None):
         sel = self.tree.selection()
@@ -320,7 +422,7 @@ class LongVideoGUIApp:
                 break
         
         if existing_idx is not None:
-            self.saved_sessions[existing_idx] = session_data
+            self.saved_sessions[existing_idx].update(session_data)
         else:
             self.saved_sessions.append(session_data)
         
@@ -334,7 +436,7 @@ class LongVideoGUIApp:
         idx = int(sel[0])
         if 0 <= idx < len(self.saved_sessions):
             item = self.saved_sessions[idx]
-            if messagebox.askyesno("確認刪除", f"確定要清除 `{item.get('video_filename')}` 的暫停紀錄嗎？"):
+            if messagebox.askyesno("確認刪除", f"確定要清除 `{item.get('video_filename')}` 的任務紀錄嗎？"):
                 self.saved_sessions.pop(idx)
                 self._save_sessions()
                 self._render_sessions_tree()
@@ -347,12 +449,31 @@ class LongVideoGUIApp:
                 item = self.saved_sessions[idx]
                 if item.get("status") == "paused_at_98":
                     self.btn_resume_phase2.config(state=tk.NORMAL)
+                    self.btn_open_session_yt.config(state=tk.DISABLED)
                 else:
                     self.btn_resume_phase2.config(state=tk.DISABLED)
+                    if item.get("video_url"):
+                        self.btn_open_session_yt.config(state=tk.NORMAL)
+                    else:
+                        self.btn_open_session_yt.config(state=tk.DISABLED)
                 self.btn_delete_session.config(state=tk.NORMAL)
                 return
         self.btn_resume_phase2.config(state=tk.DISABLED)
+        self.btn_open_session_yt.config(state=tk.DISABLED)
         self.btn_delete_session.config(state=tk.DISABLED)
+
+    def open_selected_session_yt(self):
+        sel = self.tree_sessions.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.saved_sessions):
+            item = self.saved_sessions[idx]
+            url = item.get("video_url")
+            if url:
+                webbrowser.open(url)
+            else:
+                messagebox.showinfo("提示", "該任務尚未產生或記錄 YouTube 影片連結。")
 
     def _render_sessions_tree(self):
         self.tree_sessions.delete(*self.tree_sessions.get_children())
@@ -360,34 +481,41 @@ class LongVideoGUIApp:
         
         for idx, s in enumerate(self.saved_sessions):
             filename = s.get("video_filename", "未知")
-            progress = f"{s.get('progress_pct', 98)}%"
-            paused_at = s.get("paused_at", "")[:19].replace("T", " ")
-            target_resume = s.get("target_resume_at", "")[:19].replace("T", " ")
-            status = "⏸ 暫停於98%" if s.get("status") == "paused_at_98" else "✅ 已完成"
+            is_completed = (s.get("status") == "completed")
+            progress = "100.0%" if is_completed else f"{s.get('progress_pct', 98)}%"
+            paused_at = to_tw_time_str(s.get("paused_at", ""))
+            target_resume = to_tw_time_str(s.get("target_resume_at", ""))
+            status = "✅ 已完成" if is_completed else "⏸ 暫停於98%"
             
-            countdown_str = self._calculate_countdown(s.get("target_resume_at"))
-            
-            if s.get("status") == "paused_at_98":
+            if is_completed:
+                countdown_str = "✅ 已發布完成"
+            else:
                 active_count += 1
-
+                countdown_str = self._calculate_countdown(s.get("target_resume_at"))
+            
             self.tree_sessions.insert("", tk.END, iid=str(idx), values=(
                 filename, progress, paused_at, target_resume, countdown_str, status
             ))
 
         if active_count > 0:
             self.lbl_sess_info.config(text=f"共 {active_count} 部處於 98% 暫停狀態的任務（可隨時手動或等倒數完畢續傳）")
+        elif len(self.saved_sessions) > 0:
+            self.lbl_sess_info.config(text=f"全部任務均已發布完成 (共 {len(self.saved_sessions)} 部影片)")
         else:
-            self.lbl_sess_info.config(text="目前尚無處於 98% 暫停狀態的任務")
+            self.lbl_sess_info.config(text="目前尚無任務紀錄")
 
     def _calculate_countdown(self, target_time_str: Optional[str]) -> str:
         if not target_time_str:
             return "--"
         try:
-            target_dt = datetime.fromisoformat(target_time_str)
+            s = target_time_str.strip().replace("Z", "+00:00")
+            target_dt = datetime.fromisoformat(s)
+            if target_dt.tzinfo is None:
+                target_dt = target_dt.replace(tzinfo=timezone.utc)
             now_dt = datetime.now(timezone.utc)
             diff = target_dt - now_dt
             if diff.total_seconds() <= 0:
-                return "✅ 已達 24h (隨時可續傳)"
+                return "✅ 已達目標時間 (隨時可續傳)"
             hours, remainder = divmod(int(diff.total_seconds()), 3600)
             minutes, seconds = divmod(remainder, 60)
             return f"⏳ 剩餘 {hours:02d}h {minutes:02d}m {seconds:02d}s"
@@ -395,7 +523,7 @@ class LongVideoGUIApp:
             return "時間格式無效"
 
     def _schedule_countdown_tick(self):
-        """每 1 秒更新一次表格內的 24 小時倒數計時"""
+        """每 1 秒更新一次表格內的倒數計時"""
         for item_id in self.tree_sessions.get_children():
             idx = int(item_id)
             if 0 <= idx < len(self.saved_sessions):
@@ -432,12 +560,11 @@ class LongVideoGUIApp:
                         size_bytes = getattr(item, "size", 0) or 0
                         size_str = f"{size_bytes / (1024*1024*1024):.2f} GB" if size_bytes > 1024**3 else f"{size_bytes / (1024*1024):.1f} MB"
                         
-                        import re
                         match = re.search(r"_(\d+)小時", filename)
                         duration_str = f"約 {match.group(1)} 小時" if match else "未知"
                         
                         last_mod = getattr(item, "last_modified", None)
-                        updated_str = last_mod.strftime("%Y-%m-%d %H:%M") if hasattr(last_mod, "strftime") else "剛剛"
+                        updated_str = to_tw_time_str(last_mod, "%Y-%m-%d %H:%M") if last_mod else "剛剛"
 
                         mp4_items.append({
                             "filename": filename,
@@ -451,6 +578,110 @@ class LongVideoGUIApp:
                 self.root.after(0, lambda: self._on_refresh_error(str(e)))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    # ── 雲端進度同步 (更新進度按鈕) ──
+
+    def sync_cloud_progress_async(self):
+        """非同步查詢 GitHub Actions 最新執行結果，自動比對並更新 Session 狀態"""
+        if not self.github_token:
+            return
+
+        self.btn_refresh_sessions.config(state=tk.DISABLED)
+        self.log("🔄 正在查詢 GitHub Actions 雲端工作流最新執行狀態...")
+
+        def worker():
+            try:
+                headers = {
+                    "Authorization": f"Bearer {self.github_token}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28"
+                }
+
+                workflows = ["upload_two_phase_youtube.yml", "upload_to_youtube.yml"]
+                all_runs = []
+                for wf in workflows:
+                    try:
+                        url = f"https://api.github.com/repos/{self.github_repo}/actions/workflows/{wf}/runs?per_page=10"
+                        resp = requests.get(url, headers=headers, timeout=12)
+                        if resp.status_code == 200:
+                            all_runs.extend(resp.json().get("workflow_runs", []))
+                    except Exception:
+                        pass
+
+                completed_runs = [r for r in all_runs if r.get("status") == "completed" and r.get("conclusion") == "success"]
+
+                def process_run(run):
+                    run_id = run["id"]
+                    try:
+                        jobs_url = f"https://api.github.com/repos/{self.github_repo}/actions/runs/{run_id}/jobs"
+                        jobs_resp = requests.get(jobs_url, headers=headers, timeout=10)
+                        if jobs_resp.status_code == 200:
+                            jobs = jobs_resp.json().get("jobs", [])
+                            if jobs:
+                                job = jobs[0]
+                                job_id = job["id"]
+                                job_name = job.get("name", "")
+                                logs_url = f"https://api.github.com/repos/{self.github_repo}/actions/jobs/{job_id}/logs"
+                                log_resp = requests.get(logs_url, headers=headers, timeout=15)
+                                if log_resp.status_code == 200:
+                                    log_text = log_resp.text
+                                    yt_matches = re.findall(r"RESULT_YOUTUBE_URL=(https://www\.youtube\.com/watch\?v=[\w-]+)", log_text)
+                                    if yt_matches:
+                                        return {
+                                            "run_id": run_id,
+                                            "created_at": run.get("created_at"),
+                                            "job_name": job_name,
+                                            "yt_url": yt_matches[-1],
+                                            "log_text": log_text
+                                        }
+                    except Exception:
+                        pass
+                    return None
+
+                results = []
+                with ThreadPoolExecutor(max_workers=6) as executor:
+                    for res in executor.map(process_run, completed_runs):
+                        if res:
+                            results.append(res)
+
+                results.sort(key=lambda x: x.get("created_at", ""))
+
+                updated_count = 0
+                for res in results:
+                    yt_url = res["yt_url"]
+                    job_name = res["job_name"]
+                    log_text = res["log_text"]
+                    created_at = res["created_at"]
+                    
+                    for s in self.saved_sessions:
+                        fname = s.get("video_filename", "")
+                        upload_url = s.get("upload_url", "")
+                        if fname and (fname in job_name or fname in log_text or (upload_url and upload_url in log_text)):
+                            if s.get("status") != "completed" or s.get("video_url") != yt_url:
+                                s["status"] = "completed"
+                                s["progress_pct"] = 100.0
+                                s["video_url"] = yt_url
+                                s["completed_at"] = created_at
+                                updated_count += 1
+
+                self._save_sessions()
+                self.root.after(0, lambda: self._on_sync_progress_success(updated_count))
+            except Exception as e:
+                self.root.after(0, lambda: self._on_sync_progress_error(str(e)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_sync_progress_success(self, updated_count: int):
+        self.btn_refresh_sessions.config(state=tk.NORMAL)
+        self._render_sessions_tree()
+        if updated_count > 0:
+            self.log(f"✅ 雲端進度同步完成！共更新 {updated_count} 筆任務為【已完成】！")
+        else:
+            self.log("✅ 雲端進度已同步，目前任務狀態均為最新。")
+
+    def _on_sync_progress_error(self, err_msg: str):
+        self.btn_refresh_sessions.config(state=tk.NORMAL)
+        self.log(f"⚠️ 同步雲端進度失敗: {err_msg}")
 
     def _update_tree(self, items: List[Dict[str, Any]]):
         self.btn_refresh.config(state=tk.NORMAL)
@@ -495,7 +726,48 @@ class LongVideoGUIApp:
             messagebox.showerror("缺少憑證", "找不到 GITHUB_TOKEN！請在 .env 中填寫具備 actions:write 權限之 Personal Access Token。")
             return
 
-        mode_name = "【標準模式】一次性傳輸至 100%" if mode == "standard" else "【兩階段模式】傳輸至 98% 暫停並儲存 Session"
+        if mode == "standard":
+            mode_name = "【標準模式】一次性直接傳輸至 100%"
+            workflow_file = "upload_to_youtube.yml"
+            self.current_workflow_type = "standard"
+            payload = {
+                "ref": self.github_branch,
+                "inputs": {
+                    "video_filename": selected_file,
+                    "privacy": privacy,
+                    "custom_title": title
+                }
+            }
+        else:
+            try:
+                delay_h = float(self.delay_hours_var.get().strip())
+                delay_m = float(self.delay_mins_var.get().strip())
+                if delay_h < 0 or delay_m < 0 or (delay_h == 0 and delay_m == 0):
+                    messagebox.showwarning("參數提示", "請輸入大於 0 的等待時間（例如 24 小時 0 分鐘）！")
+                    return
+            except ValueError:
+                messagebox.showwarning("格式錯誤", "續傳等待之小時與分鐘必須為數值！")
+                return
+
+            delay_h_str = str(int(delay_h) if delay_h.is_integer() else delay_h)
+            delay_m_str = str(int(delay_m) if delay_m.is_integer() else delay_m)
+            mode_name = f"【兩階段模式】傳輸至 98% 暫停，等待 {delay_h_str} 小時 {delay_m_str} 分鐘後續傳"
+
+            self.current_workflow_type = "two_phase_pause"
+            workflow_file = "upload_two_phase_youtube.yml"
+            payload = {
+                "ref": self.github_branch,
+                "inputs": {
+                    "action": "pause_at_98",
+                    "video_filename": selected_file,
+                    "upload_session_url": "",
+                    "delay_hours": delay_h_str,
+                    "delay_minutes": delay_m_str,
+                    "privacy": privacy,
+                    "custom_title": title
+                }
+            }
+
         confirm = messagebox.askyesno(
             "確認啟動雲端上傳",
             f"即將啟動 GitHub Actions 雲端串流上傳：\n\n"
@@ -512,31 +784,6 @@ class LongVideoGUIApp:
         self.btn_upload.config(state=tk.DISABLED)
         self.btn_open_yt.config(state=tk.DISABLED)
         self.status_var.set("正在發送雲端工作流請求...")
-
-        if mode == "standard":
-            self.current_workflow_type = "standard"
-            workflow_file = "upload_to_youtube.yml"
-            payload = {
-                "ref": self.github_branch,
-                "inputs": {
-                    "video_filename": selected_file,
-                    "privacy": privacy,
-                    "custom_title": title
-                }
-            }
-        else:
-            self.current_workflow_type = "two_phase_pause"
-            workflow_file = "upload_two_phase_youtube.yml"
-            payload = {
-                "ref": self.github_branch,
-                "inputs": {
-                    "action": "pause_at_98",
-                    "video_filename": selected_file,
-                    "upload_session_url": "",
-                    "privacy": privacy,
-                    "custom_title": title
-                }
-            }
 
         self.log(f"🚀 正在發送 workflow_dispatch ({workflow_file}) 至 {self.github_repo} ...")
 
@@ -755,21 +1002,21 @@ class LongVideoGUIApp:
         self._add_or_update_session(session_data)
         self.status_var.set("⏸ Phase 1 完成 (已暫停於 98%)")
         
-        target_resume = session_data.get("target_resume_at", "")[:19].replace("T", " ")
+        target_resume_tw = to_tw_time_str(session_data.get("target_resume_at", ""))
         filename = session_data.get("video_filename", "")
         
-        self.log(f"==================================================")
+        self.log("==================================================")
         self.log(f"⏸ 【階段一成功】影片 `{filename}` 已上傳至 98% 並主動暫停！")
-        self.log(f"⏳ 預計 24 小時後續傳時間 (UTC): {target_resume}")
-        self.log(f"==================================================")
+        self.log(f"⏳ 預計續傳時間 (台灣時間): {target_resume_tw}")
+        self.log("==================================================")
         
         msg = (
             f"🎉 階段一（98% 暫停）執行成功！\n\n"
             f"• 影片：{filename}\n"
             f"• 進度：98%\n"
-            f"• 預計續傳時間：{target_resume} (UTC)\n\n"
-            f"Session 資訊已成功登記至下方「24 小時續傳管理器」。\n"
-            f"24 小時後（或隨時），你可以點擊「⚡ 發動 Phase 2 續傳」完成最後 2%！"
+            f"• 預計續傳時間：{target_resume_tw} (台灣時間)\n\n"
+            f"Session 資訊已成功登記至下方「任務與續傳管理器」。\n"
+            f"時間到達後（或隨時），你可以點擊「⚡ 發動 Phase 2 續傳」完成最後 2%！"
         )
         messagebox.showinfo("Phase 1 暫停成功", msg)
 
