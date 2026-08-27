@@ -429,9 +429,13 @@ class LongVideoGUIApp:
 
     def _add_or_update_session(self, session_data: Dict[str, Any]):
         upload_url = session_data.get("upload_url")
+        filename = session_data.get("video_filename")
         existing_idx = None
         for idx, s in enumerate(self.saved_sessions):
-            if s.get("upload_url") == upload_url or s.get("video_filename") == session_data.get("video_filename"):
+            if upload_url and s.get("upload_url") == upload_url:
+                existing_idx = idx
+                break
+            elif filename and s.get("video_filename") == filename and s.get("status") != "completed":
                 existing_idx = idx
                 break
         
@@ -596,7 +600,7 @@ class LongVideoGUIApp:
     # ── 雲端進度同步 (更新進度按鈕) ──
 
     def sync_cloud_progress_async(self):
-        """非同步查詢 GitHub Actions 最新執行結果，自動比對並更新 Session 狀態"""
+        """非同步查詢 GitHub Actions 最新執行結果，自動比對並更新 Session 狀態與同步新暫停任務"""
         if not self.github_token:
             return
 
@@ -615,7 +619,7 @@ class LongVideoGUIApp:
                 all_runs = []
                 for wf in workflows:
                     try:
-                        url = f"https://api.github.com/repos/{self.github_repo}/actions/workflows/{wf}/runs?per_page=10"
+                        url = f"https://api.github.com/repos/{self.github_repo}/actions/workflows/{wf}/runs?per_page=15"
                         resp = requests.get(url, headers=headers, timeout=12)
                         if resp.status_code == 200:
                             all_runs.extend(resp.json().get("workflow_runs", []))
@@ -638,16 +642,32 @@ class LongVideoGUIApp:
                                 logs_url = f"https://api.github.com/repos/{self.github_repo}/actions/jobs/{job_id}/logs"
                                 log_resp = requests.get(logs_url, headers=headers, timeout=15)
                                 if log_resp.status_code == 200:
-                                    log_text = log_resp.text
+                                    # 強制使用 UTF-8 解碼，避免中文檔名亂碼
+                                    log_text = log_resp.content.decode("utf-8", errors="replace")
+                                    
+                                    # 1. 檢查是否有 Phase 1 產生的 Session
+                                    session_data = None
+                                    sess_matches = re.findall(r"SESSION_STATE_JSON=({.*})", log_text)
+                                    if sess_matches:
+                                        try:
+                                            session_data = json.loads(sess_matches[-1])
+                                        except Exception:
+                                            pass
+
+                                    # 2. 檢查是否有發布完成的 YouTube URL
+                                    yt_url = None
                                     yt_matches = re.findall(r"RESULT_YOUTUBE_URL=(https://www\.youtube\.com/watch\?v=[\w-]+)", log_text)
                                     if yt_matches:
-                                        return {
-                                            "run_id": run_id,
-                                            "created_at": run.get("created_at"),
-                                            "job_name": job_name,
-                                            "yt_url": yt_matches[-1],
-                                            "log_text": log_text
-                                        }
+                                        yt_url = yt_matches[-1]
+
+                                    return {
+                                        "run_id": run_id,
+                                        "created_at": run.get("created_at"),
+                                        "job_name": job_name,
+                                        "yt_url": yt_url,
+                                        "session_data": session_data,
+                                        "log_text": log_text
+                                    }
                     except Exception:
                         pass
                     return None
@@ -658,11 +678,30 @@ class LongVideoGUIApp:
                         if res:
                             results.append(res)
 
+                # 依建立時間由舊到新排序以正確回放狀態演進
                 results.sort(key=lambda x: x.get("created_at", ""))
 
                 updated_count = 0
+                
+                # 第一輪：註冊/補充所有 Phase 1 暫停的 Session
                 for res in results:
-                    yt_url = res["yt_url"]
+                    sess = res.get("session_data")
+                    if sess and sess.get("upload_url"):
+                        uurl = sess["upload_url"]
+                        exists = False
+                        for s in self.saved_sessions:
+                            if s.get("upload_url") == uurl:
+                                exists = True
+                                break
+                        if not exists:
+                            self.saved_sessions.append(sess)
+                            updated_count += 1
+
+                # 第二輪：更新已完成的 Phase 2 / Standard YouTube URL
+                for res in results:
+                    yt_url = res.get("yt_url")
+                    if not yt_url:
+                        continue
                     job_name = res["job_name"]
                     log_text = res["log_text"]
                     created_at = res["created_at"]
@@ -670,7 +709,14 @@ class LongVideoGUIApp:
                     for s in self.saved_sessions:
                         fname = s.get("video_filename", "")
                         upload_url = s.get("upload_url", "")
-                        if fname and (fname in job_name or fname in log_text or (upload_url and upload_url in log_text)):
+                        # 精確比對 upload_url 或檔名
+                        matched = False
+                        if upload_url and upload_url in log_text:
+                            matched = True
+                        elif fname and fname in log_text and f"--filename {fname}" in log_text:
+                            matched = True
+
+                        if matched:
                             if s.get("status") != "completed" or s.get("video_url") != yt_url:
                                 s["status"] = "completed"
                                 s["progress_pct"] = 100.0
@@ -682,8 +728,6 @@ class LongVideoGUIApp:
                 self.root.after(0, lambda: self._on_sync_progress_success(updated_count))
             except Exception as e:
                 self.root.after(0, lambda: self._on_sync_progress_error(str(e)))
-
-        threading.Thread(target=worker, daemon=True).start()
 
     def _on_sync_progress_success(self, updated_count: int):
         self.btn_refresh_sessions.config(state=tk.NORMAL)
@@ -1021,7 +1065,8 @@ class LongVideoGUIApp:
                         logs_url = f"https://api.github.com/repos/{self.github_repo}/actions/jobs/{job_id}/logs"
                         log_resp = requests.get(logs_url, headers=headers, timeout=30)
                         if log_resp.status_code == 200:
-                            log_text = log_resp.text
+                            # 強制使用 UTF-8 解碼，避免中文檔名亂碼
+                            log_text = log_resp.content.decode("utf-8", errors="replace")
                             
                             # 1. 檢查是否包含 SESSION_STATE_JSON (Phase 1 輸出)
                             import re
