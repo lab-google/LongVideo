@@ -81,7 +81,7 @@ class LongVideoGUIApp:
         self.upload_mode_var = tk.StringVar(value="standard")  # standard 或 two_phase
         self.delay_hours_var = tk.StringVar(value="24")
         self.delay_mins_var = tk.StringVar(value="0")
-        self.privacy_var = tk.StringVar(value="public")
+        self.privacy_var = tk.StringVar(value="unlisted")
         self.custom_title_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="就緒")
         self.auto_resume_var = tk.BooleanVar(value=True)
@@ -255,7 +255,7 @@ class LongVideoGUIApp:
         self.entry_selected.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 15))
 
         ttk.Label(row1, text="發布隱私：", style="Header.TLabel").pack(side=tk.LEFT, padx=(0, 5))
-        privacy_combo = ttk.Combobox(row1, textvariable=self.privacy_var, values=["public", "unlisted", "private"], state="readonly", width=10)
+        privacy_combo = ttk.Combobox(row1, textvariable=self.privacy_var, values=["private", "unlisted", "public"], state="readonly", width=10)
         privacy_combo.pack(side=tk.LEFT)
 
         row2 = ttk.Frame(sec2)
@@ -611,7 +611,7 @@ class LongVideoGUIApp:
         """當倒數結束且開啟自動續傳時，Python 自動發動 Phase 2 續傳指令"""
         filename = session_item.get("video_filename", "")
         upload_url = session_item.get("upload_url", "")
-        privacy = session_item.get("privacy", "public")
+        privacy = session_item.get("privacy", "private")
 
         if not upload_url or not self.github_token:
             return
@@ -1012,7 +1012,7 @@ class LongVideoGUIApp:
         session_item = self.saved_sessions[idx]
         filename = session_item.get("video_filename", "")
         upload_url = session_item.get("upload_url", "")
-        privacy = session_item.get("privacy", "public")
+        privacy = session_item.get("privacy", "private")
 
         if not upload_url:
             messagebox.showerror("錯誤", "此紀錄中找不到有效的 YouTube Upload URL！")

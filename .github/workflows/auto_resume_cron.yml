@@ -1,10 +1,10 @@
-name: YouTube Auto Resume Scheduler (Cron / 15m)
-run-name: "🔍 定時巡檢 Phase 2 續傳 (15m)"
+name: YouTube Auto Resume Scheduler (Cron / 5m)
+run-name: "🔍 定時巡檢 Phase 2 續傳 (5m)"
 
 on:
   schedule:
-    # 每 15 分鐘定期巡檢一次
-    - cron: '*/15 * * * *'
+    # 每 5 分鐘定期巡檢一次（GitHub Actions 最高頻率）
+    - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
       dry_run:

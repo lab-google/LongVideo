@@ -28,12 +28,12 @@ on:
       privacy:
         description: 'YouTube 影片隱私權限'
         required: true
-        default: 'public'
+        default: 'unlisted'
         type: choice
         options:
-          - 'public'
           - 'unlisted'
           - 'private'
+          - 'public'
       custom_title:
         description: '自訂 YouTube 標題 (留空則自動產生)'
         required: false
@@ -51,7 +51,7 @@ on:
         default: '0'
 
 concurrency:
-  group: two-phase-${{ github.event.inputs.video_filename }}
+  group: two-phase-${{ github.event.inputs.custom_title || format('{0}-{1}h{2}m', github.event.inputs.video_filename, github.event.inputs.delay_hours || '0', github.event.inputs.delay_minutes || '0') }}
   cancel-in-progress: false
 
 permissions:

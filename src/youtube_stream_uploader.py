@@ -239,7 +239,7 @@ def format_default_metadata(filename: str, novel_name: str = "大主宰") -> Tup
 
 def upload_stream_to_youtube(
     video_filename: str,
-    privacy: str = "public",
+    privacy: str = "unlisted",
     custom_title: Optional[str] = None,
     dataset: str = TARGET_DATASET,
     folder: str = TARGET_FOLDER,
@@ -363,7 +363,7 @@ def upload_stream_to_youtube(
 def main():
     parser = argparse.ArgumentParser(description="YouTube Stream Uploader (Zero-Disk Stream from Hugging Face)")
     parser.add_argument("--filename", required=True, help="Hugging Face Dataset 內的影片檔名 (例如: 第1-2部_22小時.mp4)")
-    parser.add_argument("--privacy", choices=["public", "unlisted", "private"], default="public", help="影片發布隱私權限")
+    parser.add_argument("--privacy", choices=["private", "unlisted", "public"], default="unlisted", help="影片發布隱私權限")
     parser.add_argument("--title", default="", help="自訂 YouTube 影片標題 (選填)")
     parser.add_argument("--dataset", default=TARGET_DATASET, help="Hugging Face 資料集名稱")
     parser.add_argument("--folder", default=TARGET_FOLDER, help="資料集內資料夾路徑")

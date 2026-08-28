@@ -12,12 +12,12 @@ on:
       privacy:
         description: 'YouTube 影片隱私權限'
         required: true
-        default: 'public'
+        default: 'unlisted'
         type: choice
         options:
-          - 'public'
           - 'unlisted'
           - 'private'
+          - 'public'
       custom_title:
         description: '自訂 YouTube 標題 (留空則自動產生)'
         required: false

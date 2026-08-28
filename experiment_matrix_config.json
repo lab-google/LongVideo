@@ -1,0 +1,52 @@
+{
+  "durations": [
+    {
+      "key": "22h",
+      "label": "22 小時",
+      "filename": "第1-2部_22小時.mp4",
+      "hours_val": 22,
+      "size_est": "~1.34 GB"
+    },
+    {
+      "key": "44h",
+      "label": "44 小時",
+      "filename": "第1-4部_44小時.mp4",
+      "hours_val": 44,
+      "size_est": "~2.68 GB"
+    },
+    {
+      "key": "131h",
+      "label": "131 小時",
+      "filename": "第1-12部_131小時.mp4",
+      "hours_val": 131,
+      "size_est": "~8.07 GB"
+    },
+    {
+      "key": "243h",
+      "label": "243 小時",
+      "filename": "第1-23部_243小時.mp4",
+      "hours_val": 243,
+      "size_est": "~14.59 GB"
+    }
+  ],
+  "intervals": [
+    {
+      "key": "1m",
+      "label": "1 分鐘",
+      "delay_hours": 0,
+      "delay_minutes": 1
+    },
+    {
+      "key": "12h",
+      "label": "12 小時",
+      "delay_hours": 12,
+      "delay_minutes": 0
+    },
+    {
+      "key": "24h",
+      "label": "24 小時",
+      "delay_hours": 24,
+      "delay_minutes": 0
+    }
+  ]
+}

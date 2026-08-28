@@ -248,7 +248,7 @@ def check_and_trigger_resumes(
         upload_url = sess.get("upload_url", "")
         target_resume_str = sess.get("target_resume_at")
         target_resume_dt = parse_iso_datetime(target_resume_str)
-        privacy = sess.get("privacy", "public")
+        privacy = sess.get("privacy", "unlisted")
         p1_created_str = p1.get("created_at")
         p1_created_dt = parse_iso_datetime(p1_created_str)
         source_run_id = p1.get("run_id")

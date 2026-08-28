@@ -65,3 +65,4 @@ desktop.ini
 .pytest_cache/
 upload_session_state.json
 resumable_sessions.json
+experiment_matrix_state.json

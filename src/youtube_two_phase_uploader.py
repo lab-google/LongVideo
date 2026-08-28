@@ -43,7 +43,7 @@ def init_resumable_session(
     total_size: int,
     title: str,
     description: str,
-    privacy: str = "public"
+    privacy: str = "unlisted"
 ) -> str:
     """
     發送初始 POST 請求至 YouTube API 建立 Resumable Upload Session，取得 upload_url。
@@ -125,7 +125,7 @@ def start_phase_1_upload(
     pause_pct: float = 98.0,
     delay_hours: float = 24.0,
     delay_minutes: float = 0.0,
-    privacy: str = "public",
+    privacy: str = "unlisted",
     custom_title: Optional[str] = None,
     dataset: str = TARGET_DATASET,
     folder: str = TARGET_FOLDER,
@@ -389,7 +389,7 @@ def main():
     parser.add_argument("--filename", required=True, help="Hugging Face Dataset 內的影片檔名")
     parser.add_argument("--upload-url", default="", help="[Phase 2 專用] YouTube Resumable Upload Session URL")
     parser.add_argument("--pause-pct", type=float, default=98.0, help="[Phase 1 專用] 暫停之百分比門檻 (預設 98)")
-    parser.add_argument("--privacy", choices=["public", "unlisted", "private"], default="public", help="發布隱私權限")
+    parser.add_argument("--privacy", choices=["private", "unlisted", "public"], default="unlisted", help="發布隱私權限")
     parser.add_argument("--title", default="", help="自訂標題 (選填)")
     parser.add_argument("--delay-hours", type=float, default=24.0, help="目標續傳等待之小時數 (預設 24)")
     parser.add_argument("--delay-minutes", type=float, default=0.0, help="目標續傳等待之分鐘數 (預設 0)")
