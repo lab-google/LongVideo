@@ -84,6 +84,12 @@ class LongVideoGUIApp:
         self.privacy_var = tk.StringVar(value="public")
         self.custom_title_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="就緒")
+        self.auto_resume_var = tk.BooleanVar(value=True)
+        self.auto_trigger_in_flight: set = set()
+
+        # 綁定等待時間變更事件，動態更新預設影片標題
+        self.delay_hours_var.trace_add("write", self._on_delay_change)
+        self.delay_mins_var.trace_add("write", self._on_delay_change)
         
         self.current_run_id: Optional[int] = None
         self.current_workflow_type: str = "standard"  # standard, two_phase_pause, two_phase_resume
@@ -302,6 +308,12 @@ class LongVideoGUIApp:
         self.lbl_sess_info = ttk.Label(sess_tool_frame, text="正在載入任務進度...", font=("Microsoft JhengHei", 9))
         self.lbl_sess_info.pack(side=tk.LEFT)
 
+        self.chk_auto_resume = ttk.Checkbutton(
+            sess_tool_frame, text="⏰ 時間到達自動續傳 (Auto-Resume)",
+            variable=self.auto_resume_var
+        )
+        self.chk_auto_resume.pack(side=tk.LEFT, padx=(15, 0))
+
         self.btn_refresh_sessions = ttk.Button(
             sess_tool_frame, text="🔄 更新進度",
             command=self.sync_cloud_progress_async
@@ -403,11 +415,40 @@ class LongVideoGUIApp:
         self.selected_file_var.set(filename)
         self._auto_fill_title()
 
-    def _auto_fill_title(self):
+    def _generate_default_title(self) -> str:
         filename = self.selected_file_var.get().strip()
-        if filename:
-            title, _ = format_default_metadata(filename)
+        if not filename:
+            return ""
+        clean_filename = os.path.splitext(filename)[0]
+        
+        try:
+            h_raw = self.delay_hours_var.get().strip()
+            h_val = float(h_raw if h_raw != "" else "0")
+            h_str = str(int(h_val) if h_val.is_integer() else h_val)
+        except Exception:
+            h_str = self.delay_hours_var.get().strip() or "0"
+
+        try:
+            m_raw = self.delay_mins_var.get().strip()
+            m_val = float(m_raw if m_raw != "" else "0")
+            m_str = str(int(m_val) if m_val.is_integer() else m_val)
+        except Exception:
+            m_str = self.delay_mins_var.get().strip() or "0"
+
+        return f"{h_str}小時{m_str}分鐘_{clean_filename}"
+
+    def _auto_fill_title(self):
+        title = self._generate_default_title()
+        if title:
             self.custom_title_var.set(title)
+
+    def _on_delay_change(self, *args):
+        # 當使用者調整等待時間時，若標題為空或符合「預設等待時間_檔名」格式，則自動連動更新
+        curr_title = self.custom_title_var.get().strip()
+        if not curr_title or re.match(r"^\d+(\.\d+)?小時\d+(\.\d+)?分鐘_", curr_title):
+            new_title = self._generate_default_title()
+            if new_title:
+                self.custom_title_var.set(new_title)
 
     # ── Session 狀態管理 ──
 
@@ -499,16 +540,21 @@ class LongVideoGUIApp:
         
         for idx, s in enumerate(self.saved_sessions):
             filename = s.get("video_filename", "未知")
-            is_completed = (s.get("status") == "completed")
+            st = s.get("status")
+            is_completed = (st == "completed")
             progress = "100.0%" if is_completed else f"{s.get('progress_pct', 98)}%"
             paused_at = to_tw_time_str(s.get("paused_at", ""))
             target_resume = to_tw_time_str(s.get("target_resume_at", ""))
-            status = "✅ 已完成" if is_completed else "⏸ 暫停於98%"
             
             if is_completed:
+                status = "✅ 已完成"
                 countdown_str = "✅ 已發布完成"
+            elif st == "resuming":
+                status = "⚡ 續傳中..."
+                countdown_str = "🚀 雲端發布中"
             else:
                 active_count += 1
+                status = "⏸ 暫停於98%"
                 countdown_str = self._calculate_countdown(s.get("target_resume_at"))
             
             self.tree_sessions.insert("", tk.END, iid=str(idx), values=(
@@ -516,7 +562,7 @@ class LongVideoGUIApp:
             ))
 
         if active_count > 0:
-            self.lbl_sess_info.config(text=f"共 {active_count} 部處於 98% 暫停狀態的任務（可隨時手動或等倒數完畢續傳）")
+            self.lbl_sess_info.config(text=f"共 {active_count} 部處於 98% 暫停狀態的任務（時間到達自動續傳中）")
         elif len(self.saved_sessions) > 0:
             self.lbl_sess_info.config(text=f"全部任務均已發布完成 (共 {len(self.saved_sessions)} 部影片)")
         else:
@@ -541,7 +587,7 @@ class LongVideoGUIApp:
             return "時間格式無效"
 
     def _schedule_countdown_tick(self):
-        """每 1 秒更新一次表格內的倒數計時"""
+        """每 1 秒更新一次表格內的倒數計時，並在時間到達時由 Python 自動發動 Phase 2 續傳"""
         for item_id in self.tree_sessions.get_children():
             idx = int(item_id)
             if 0 <= idx < len(self.saved_sessions):
@@ -551,7 +597,75 @@ class LongVideoGUIApp:
                     cur_vals = list(self.tree_sessions.item(item_id, "values"))
                     cur_vals[4] = cd
                     self.tree_sessions.item(item_id, values=cur_vals)
+
+                    # ⏰ 判定是否到達時間並自動發動續傳
+                    if self.auto_resume_var.get() and cd.startswith("✅ 已達目標時間"):
+                        target_key = s.get("upload_url") or s.get("video_filename")
+                        if target_key and target_key not in self.auto_trigger_in_flight:
+                            self.auto_trigger_in_flight.add(target_key)
+                            self._auto_trigger_phase_2(s, idx)
+
         self.root.after(1000, self._schedule_countdown_tick)
+
+    def _auto_trigger_phase_2(self, session_item: Dict[str, Any], idx: int):
+        """當倒數結束且開啟自動續傳時，Python 自動發動 Phase 2 續傳指令"""
+        filename = session_item.get("video_filename", "")
+        upload_url = session_item.get("upload_url", "")
+        privacy = session_item.get("privacy", "public")
+
+        if not upload_url or not self.github_token:
+            return
+
+        session_item["status"] = "resuming"
+        self._save_sessions()
+        self._render_sessions_tree()
+
+        self.log("=" * 55)
+        self.log(f"⏰ [本機自動排程] 影片 `{filename}` 已到達預約續傳時間！")
+        self.log(f"🚀 Python 正在自動向 GitHub Actions 發送 Phase 2 續傳請求...")
+        self.log("=" * 55)
+
+        self.status_var.set(f"⏰ 自動觸發 Phase 2: {filename}")
+        self.current_workflow_type = "two_phase_resume"
+        workflow_file = "upload_two_phase_youtube.yml"
+        payload = {
+            "ref": self.github_branch,
+            "inputs": {
+                "action": "resume_last_2pct",
+                "video_filename": filename,
+                "upload_session_url": upload_url,
+                "privacy": privacy,
+                "custom_title": session_item.get("custom_title", "")
+            }
+        }
+
+        def worker():
+            try:
+                url = f"https://api.github.com/repos/{self.github_repo}/actions/workflows/{workflow_file}/dispatches"
+                headers = {
+                    "Authorization": f"Bearer {self.github_token}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28"
+                }
+                resp = requests.post(url, headers=headers, json=payload, timeout=20)
+                if resp.status_code not in (200, 204):
+                    raise RuntimeError(f"GitHub API 回應錯誤 ({resp.status_code}): {resp.text}")
+
+                self.root.after(0, lambda: self.log(f"✅ [本機自動排程] 成功觸發 Phase 2 雲端續傳！正在即時監控..."))
+                self.root.after(0, lambda: self.status_var.set("Phase 2 續傳已自動觸發，正在監控雲端進度..."))
+
+                time.sleep(3)
+                self.root.after(0, lambda: self._start_run_monitoring(workflow_file))
+            except Exception as e:
+                self.root.after(0, lambda: self.log(f"❌ [本機自動排程] 觸發失敗: {e}"))
+                session_item["status"] = "paused_at_98"
+                target_key = session_item.get("upload_url") or session_item.get("video_filename")
+                if target_key in self.auto_trigger_in_flight:
+                    self.auto_trigger_in_flight.remove(target_key)
+                self._save_sessions()
+                self._render_sessions_tree()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # ── Hugging Face 列表載入 ──
 
@@ -627,6 +741,7 @@ class LongVideoGUIApp:
                         pass
 
                 completed_runs = [r for r in all_runs if r.get("status") == "completed" and r.get("conclusion") == "success"]
+                running_runs = [r for r in all_runs if r.get("status") in ("queued", "in_progress")]
 
                 def process_run(run):
                     run_id = run["id"]
@@ -641,40 +756,40 @@ class LongVideoGUIApp:
                                 job_name = job.get("name", "")
                                 logs_url = f"https://api.github.com/repos/{self.github_repo}/actions/jobs/{job_id}/logs"
                                 log_resp = requests.get(logs_url, headers=headers, timeout=15)
+                                log_text = ""
                                 if log_resp.status_code == 200:
-                                    # 強制使用 UTF-8 解碼，避免中文檔名亂碼
                                     log_text = log_resp.content.decode("utf-8", errors="replace")
                                     
-                                    # 1. 檢查是否有 Phase 1 產生的 Session
-                                    session_data = None
-                                    sess_matches = re.findall(r"SESSION_STATE_JSON=({.*})", log_text)
-                                    if sess_matches:
-                                        try:
-                                            session_data = json.loads(sess_matches[-1])
-                                        except Exception:
-                                            pass
+                                session_data = None
+                                sess_matches = re.findall(r"SESSION_STATE_JSON=({.*})", log_text)
+                                if sess_matches:
+                                    try:
+                                        session_data = json.loads(sess_matches[-1])
+                                    except Exception:
+                                        pass
 
-                                    # 2. 檢查是否有發布完成的 YouTube URL
-                                    yt_url = None
-                                    yt_matches = re.findall(r"RESULT_YOUTUBE_URL=(https://www\.youtube\.com/watch\?v=[\w-]+)", log_text)
-                                    if yt_matches:
-                                        yt_url = yt_matches[-1]
+                                yt_url = None
+                                yt_matches = re.findall(r"RESULT_YOUTUBE_URL=(https://www\.youtube\.com/watch\?v=[\w-]+)", log_text)
+                                if yt_matches:
+                                    yt_url = yt_matches[-1]
 
-                                    return {
-                                        "run_id": run_id,
-                                        "created_at": run.get("created_at"),
-                                        "job_name": job_name,
-                                        "yt_url": yt_url,
-                                        "session_data": session_data,
-                                        "log_text": log_text
-                                    }
+                                return {
+                                    "run_id": run_id,
+                                    "status": run.get("status"),
+                                    "conclusion": run.get("conclusion"),
+                                    "created_at": run.get("created_at"),
+                                    "job_name": job_name,
+                                    "yt_url": yt_url,
+                                    "session_data": session_data,
+                                    "log_text": log_text
+                                }
                     except Exception:
                         pass
                     return None
 
                 results = []
                 with ThreadPoolExecutor(max_workers=6) as executor:
-                    for res in executor.map(process_run, completed_runs):
+                    for res in executor.map(process_run, completed_runs + running_runs):
                         if res:
                             results.append(res)
 
@@ -697,7 +812,23 @@ class LongVideoGUIApp:
                             self.saved_sessions.append(sess)
                             updated_count += 1
 
-                # 第二輪：更新已完成的 Phase 2 / Standard YouTube URL
+                # 第二輪：同步正在進行中 (queued / in_progress) 的 Phase 2 Run
+                for res in results:
+                    if res.get("status") in ("queued", "in_progress"):
+                        job_name = res["job_name"]
+                        log_text = res["log_text"]
+                        if "resume_last_2pct" in job_name or "action=resume" in log_text:
+                            for s in self.saved_sessions:
+                                fname = s.get("video_filename", "")
+                                uurl = s.get("upload_url", "")
+                                if (uurl and uurl in log_text) or (fname and fname in job_name):
+                                    if s.get("status") == "paused_at_98":
+                                        s["status"] = "resuming"
+                                        target_key = uurl or fname
+                                        self.auto_trigger_in_flight.add(target_key)
+                                        updated_count += 1
+
+                # 第三輪：更新已完成的 Phase 2 / Standard YouTube URL
                 for res in results:
                     yt_url = res.get("yt_url")
                     if not yt_url:
@@ -709,7 +840,6 @@ class LongVideoGUIApp:
                     for s in self.saved_sessions:
                         fname = s.get("video_filename", "")
                         upload_url = s.get("upload_url", "")
-                        # 精確比對 upload_url 或檔名
                         matched = False
                         if upload_url and upload_url in log_text:
                             matched = True
@@ -912,7 +1042,7 @@ class LongVideoGUIApp:
                 "video_filename": filename,
                 "upload_session_url": upload_url,
                 "privacy": privacy,
-                "custom_title": ""
+                "custom_title": session_item.get("custom_title", "")
             }
         }
 

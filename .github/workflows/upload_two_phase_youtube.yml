@@ -1,6 +1,8 @@
 name: YouTube Two-Phase Resumable Upload
 run-name: >-
-  ${{ github.event.inputs.action == 'pause_at_98' && format('⏸ Phase 1 (98% 暫停 / 等待 {0}h{1}m) - {2}', github.event.inputs.delay_hours || '24', github.event.inputs.delay_minutes || '0', github.event.inputs.video_filename) || format('🚀 Phase 2 (續傳 2%) - {0}', github.event.inputs.video_filename) }}
+  ${{ github.event.inputs.action == 'pause_at_98'
+      && format('⏸ {0} (Phase 1 暫停)', github.event.inputs.custom_title != '' && github.event.inputs.custom_title || format('{0}小時{1}分鐘_{2}', github.event.inputs.delay_hours || '24', github.event.inputs.delay_minutes || '0', github.event.inputs.video_filename))
+      || format('🚀 {0} (Phase 2 續傳)', github.event.inputs.custom_title != '' && github.event.inputs.custom_title || github.event.inputs.video_filename) }}
 
 on:
   workflow_dispatch:
@@ -48,12 +50,16 @@ on:
         type: string
         default: '0'
 
+concurrency:
+  group: two-phase-${{ github.event.inputs.video_filename }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
   two_phase_upload:
-    name: "${{ github.event.inputs.action }}: ${{ github.event.inputs.video_filename }}"
+    name: "${{ github.event.inputs.action == 'pause_at_98' && 'Phase 1' || 'Phase 2' }}: ${{ github.event.inputs.custom_title || github.event.inputs.video_filename }}"
     runs-on: ubuntu-latest
     timeout-minutes: 360
 

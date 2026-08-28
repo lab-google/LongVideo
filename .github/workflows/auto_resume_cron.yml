@@ -1,0 +1,74 @@
+name: YouTube Auto Resume Scheduler (Cron / 15m)
+run-name: "🔍 定時巡檢 Phase 2 續傳 (15m)"
+
+on:
+  schedule:
+    # 每 15 分鐘定期巡檢一次
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '僅模擬檢查不實際發送觸發指令 (Dry Run)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  check_and_auto_resume:
+    name: "🔍 巡檢 Phase 2 續傳任務"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Auto Resume Checker
+        env:
+          PYTHONUNBUFFERED: "1"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+          GITHUB_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -eo pipefail
+
+          EXTRA_ARGS=()
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            EXTRA_ARGS+=(--dry-run)
+          fi
+
+          python -m src.auto_resume_checker "${EXTRA_ARGS[@]}" 2>&1 | tee cron_output.log
+
+      - name: Workflow Summary
+        if: always()
+        run: |
+          echo "## 🕒 YouTube 兩階段續傳定時巡檢結果" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| 巡檢項目 | 內容 |" >> $GITHUB_STEP_SUMMARY
+          echo "| :--- | :--- |" >> $GITHUB_STEP_SUMMARY
+          echo "| ⏰ **執行時間 (UTC)** | \`$(date -u +"%Y-%m-%d %H:%M:%S UTC")\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| 📂 **目標倉庫** | \`${{ github.repository }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 📋 巡檢詳細日誌" >> $GITHUB_STEP_SUMMARY
+          echo '```text' >> $GITHUB_STEP_SUMMARY
+          if [ -f cron_output.log ]; then
+            tail -n 35 cron_output.log >> $GITHUB_STEP_SUMMARY
+          else
+            echo "無日誌產出" >> $GITHUB_STEP_SUMMARY
+          fi
+          echo '```' >> $GITHUB_STEP_SUMMARY

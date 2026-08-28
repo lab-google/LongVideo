@@ -1,5 +1,5 @@
 name: Upload Long Video to YouTube
-run-name: "🎬 直接上傳 (0% ➔ 100%) - ${{ github.event.inputs.video_filename }}"
+run-name: "🎬 ${{ github.event.inputs.custom_title != '' && github.event.inputs.custom_title || github.event.inputs.video_filename }} (直接上傳)"
 
 on:
   workflow_dispatch:
@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   stream_upload_to_youtube:
-    name: "Upload: ${{ github.event.inputs.video_filename }}"
+    name: "Upload: ${{ github.event.inputs.custom_title || github.event.inputs.video_filename }}"
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
