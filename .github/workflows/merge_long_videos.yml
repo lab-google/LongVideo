@@ -1,4 +1,5 @@
 name: Merge & Upload Long Videos
+run-name: "🧩 合成任務 (階梯 ${{ github.event.inputs.target }})"
 
 on:
   workflow_dispatch:

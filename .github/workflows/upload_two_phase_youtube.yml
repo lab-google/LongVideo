@@ -1,4 +1,6 @@
-name: YouTube Two-Phase Resumable Upload (98% Pause / 24h Resume)
+name: YouTube Two-Phase Resumable Upload
+run-name: >-
+  ${{ github.event.inputs.action == 'pause_at_98' && format('⏸ Phase 1 (98% 暫停 / 等待 {0}h{1}m) - {2}', github.event.inputs.delay_hours || '24', github.event.inputs.delay_minutes || '0', github.event.inputs.video_filename) || format('🚀 Phase 2 (續傳 2%) - {0}', github.event.inputs.video_filename) }}
 
 on:
   workflow_dispatch:
@@ -151,6 +153,7 @@ jobs:
               echo "| 項目 | 內容 |" >> $GITHUB_STEP_SUMMARY
               echo "| :--- | :--- |" >> $GITHUB_STEP_SUMMARY
               echo "| 📁 **目標檔案** | \`${{ github.event.inputs.video_filename }}\` |" >> $GITHUB_STEP_SUMMARY
+              echo "| ⏱️ **設定等待時間** | \`${{ github.event.inputs.delay_hours || '24' }} 小時 ${{ github.event.inputs.delay_minutes || '0' }} 分鐘\` |" >> $GITHUB_STEP_SUMMARY
               echo "| 🔒 **隱私權限** | \`${{ github.event.inputs.privacy }}\` |" >> $GITHUB_STEP_SUMMARY
               echo "" >> $GITHUB_STEP_SUMMARY
               echo "### 🔑 階段一 Session 資訊 (請用於階段二 resume)" >> $GITHUB_STEP_SUMMARY
