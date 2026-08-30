@@ -9,6 +9,7 @@ import sys
 import io
 import json
 import time
+import hashlib
 import logging
 import argparse
 import urllib.parse
@@ -36,6 +37,13 @@ logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(m
 logger = logging.getLogger("two_phase_uploader")
 
 CHUNK_SIZE = 32 * 1024 * 1024  # 32 MB (必須為 256KB 的整數倍，提升雲端吞吐量)
+
+
+def make_session_id(upload_url: str) -> str:
+    """產生可公開比對、但不洩漏 upload URL 的穩定 session 識別碼。"""
+    if not upload_url:
+        return ""
+    return hashlib.sha256(upload_url.encode("utf-8")).hexdigest()[:20]
 
 
 def init_resumable_session(
@@ -232,6 +240,7 @@ def start_phase_1_upload(
     tw_resume_time = resume_target.astimezone(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
     session_state = {
+        "session_id": make_session_id(upload_url),
         "status": "paused_at_98",
         "video_filename": video_filename,
         "upload_url": upload_url,
@@ -260,6 +269,7 @@ def start_phase_1_upload(
     logger.info("=" * 60)
 
     print(f"SESSION_STATE_JSON={json.dumps(session_state, ensure_ascii=False)}")
+    print(f"SESSION_ID={session_state['session_id']}")
     return session_state
 
 
@@ -277,6 +287,7 @@ def resume_phase_2_upload(
     logger.info("=" * 60)
     logger.info(f"🚀 啟動【階段二】：24小時後接續上傳剩餘 2% 至 100%")
     logger.info(f"目標檔案: {video_filename}")
+    logger.info(f"Session ID: {make_session_id(upload_url)}")
     logger.info("=" * 60)
 
     clean_folder = folder.strip("/")

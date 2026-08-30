@@ -13,6 +13,7 @@ import sys
 import re
 import json
 import time
+import hashlib
 import logging
 import argparse
 from datetime import datetime, timezone, timedelta
@@ -30,6 +31,15 @@ logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(m
 logger = logging.getLogger("auto_resume_checker")
 
 TW_TZ = timezone(timedelta(hours=8))
+DEFAULT_LOOKBACK_DAYS = int(os.getenv("AUTO_RESUME_LOOKBACK_DAYS", "14"))
+DEFAULT_MAX_RETRIES = int(os.getenv("AUTO_RESUME_MAX_RETRIES", "3"))
+
+
+def make_session_id(upload_url: str) -> str:
+    """產生穩定且不洩漏 resumable upload URL 的識別碼。"""
+    if not upload_url:
+        return ""
+    return hashlib.sha256(upload_url.encode("utf-8")).hexdigest()[:20]
 
 
 def parse_iso_datetime(dt_str: Optional[str]) -> Optional[datetime]:
@@ -50,25 +60,44 @@ def fetch_workflow_runs(
     repo: str,
     token: str,
     workflow_file: str = "upload_two_phase_youtube.yml",
-    per_page: int = 30
+    per_page: int = 100,
+    lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+    max_pages: int = 10,
 ) -> List[Dict[str, Any]]:
-    """向 GitHub API 查詢指定工作流之執行紀錄"""
+    """分頁查詢回溯期內的 workflow runs，避免等待任務被前 30 筆擠掉。"""
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28"
     }
-    url = f"https://api.github.com/repos/{repo}/actions/workflows/{workflow_file}/runs?per_page={per_page}"
-    try:
-        resp = requests.get(url, headers=headers, timeout=20)
-        if resp.status_code == 200:
-            return resp.json().get("workflow_runs", [])
-        else:
-            logger.error(f"查詢 GitHub 工作流紀錄失敗 (HTTP {resp.status_code}): {resp.text}")
-            return []
-    except Exception as e:
-        logger.error(f"連線 GitHub API 失敗: {e}")
-        return []
+    cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+    collected: List[Dict[str, Any]] = []
+    for page in range(1, max_pages + 1):
+        url = (
+            f"https://api.github.com/repos/{repo}/actions/workflows/{workflow_file}/runs"
+            f"?per_page={per_page}&page={page}"
+        )
+        try:
+            resp = requests.get(url, headers=headers, timeout=20)
+            if resp.status_code != 200:
+                logger.error(f"查詢 GitHub 工作流紀錄失敗 (HTTP {resp.status_code}): {resp.text}")
+                break
+            page_runs = resp.json().get("workflow_runs", [])
+            if not page_runs:
+                break
+            collected.extend(page_runs)
+            oldest = parse_iso_datetime(page_runs[-1].get("created_at"))
+            if len(page_runs) < per_page or (oldest and oldest < cutoff):
+                break
+        except Exception as e:
+            logger.error(f"連線 GitHub API 失敗: {e}")
+            break
+
+    return [
+        run for run in collected
+        if not parse_iso_datetime(run.get("created_at"))
+        or parse_iso_datetime(run.get("created_at")) >= cutoff
+    ]
 
 
 def process_single_run(run: Dict[str, Any], repo: str, token: str) -> Optional[Dict[str, Any]]:
@@ -102,9 +131,9 @@ def process_single_run(run: Dict[str, Any], repo: str, token: str) -> Optional[D
         # 判斷 action 與 filename
         action = "unknown"
         filename = ""
-        if "pause_at_98" in job_name:
+        if "pause_at_98" in job_name or job_name.startswith("Phase 1:"):
             action = "pause_at_98"
-        elif "resume_last_2pct" in job_name:
+        elif "resume_last_2pct" in job_name or job_name.startswith("Phase 2:"):
             action = "resume_last_2pct"
 
         match_mp4 = re.search(r"([\w\-–—_]+\.mp4)", job_name)
@@ -138,6 +167,15 @@ def process_single_run(run: Dict[str, Any], repo: str, token: str) -> Optional[D
             except Exception:
                 pass
 
+        session_id = ""
+        match_session_id = re.search(r"\[session:([0-9a-f]{12,64})\]", job_name, re.IGNORECASE)
+        if match_session_id:
+            session_id = match_session_id.group(1).lower()
+        if not session_id:
+            log_session_ids = re.findall(r"(?:SESSION_ID=|Session ID:\s*)([0-9a-f]{12,64})", log_text, re.IGNORECASE)
+            if log_session_ids:
+                session_id = log_session_ids[-1].lower()
+
         yt_url = None
         yt_matches = re.findall(r"RESULT_YOUTUBE_URL=(https://www\.youtube\.com/watch\?v=[\w-]+)", log_text)
         if yt_matches:
@@ -147,6 +185,8 @@ def process_single_run(run: Dict[str, Any], repo: str, token: str) -> Optional[D
         upload_url = ""
         if session_data:
             upload_url = session_data.get("upload_url", "")
+            session_id = session_data.get("session_id") or session_id or make_session_id(upload_url)
+            session_data["session_id"] = session_id
         else:
             match_url = re.search(r"--upload-url\s+[\"']?(https://[^\s\"']+)[\"']?", log_text)
             if match_url:
@@ -165,6 +205,8 @@ def process_single_run(run: Dict[str, Any], repo: str, token: str) -> Optional[D
             "created_at": created_at,
             "html_url": html_url,
             "session_data": session_data,
+            "session_id": session_id,
+            "job_name": job_name,
             "upload_url": upload_url,
             "yt_url": yt_url,
             "log_text": log_text
@@ -177,14 +219,17 @@ def process_single_run(run: Dict[str, Any], repo: str, token: str) -> Optional[D
 def find_active_and_pending_sessions(
     repo: str,
     token: str,
-    workflow_file: str = "upload_two_phase_youtube.yml"
+    workflow_file: str = "upload_two_phase_youtube.yml",
+    lookback_days: int = DEFAULT_LOOKBACK_DAYS,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     並行掃描所有工作流執行紀錄，分類為：
     1. Phase 1 暫停 Sessions
     2. Phase 2 續傳 Runs
     """
-    raw_runs = fetch_workflow_runs(repo, token, workflow_file, per_page=30)
+    raw_runs = fetch_workflow_runs(
+        repo, token, workflow_file, per_page=100, lookback_days=lookback_days
+    )
     logger.info(f"獲取到 {len(raw_runs)} 筆工作流執行紀錄，正在非同步解析日誌與狀態...")
 
     parsed_runs: List[Dict[str, Any]] = []
@@ -208,7 +253,9 @@ def check_and_trigger_resumes(
     repo: str = GITHUB_REPO,
     token: str = GITHUB_TOKEN,
     branch: str = GITHUB_BRANCH,
-    dry_run: bool = False
+    dry_run: bool = False,
+    lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+    max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> List[Dict[str, Any]]:
     """
     定時巡檢核心邏輯：
@@ -227,7 +274,9 @@ def check_and_trigger_resumes(
     logger.info(f"當前檢查時間 (台灣時間): {datetime.now(TW_TZ).strftime('%Y-%m-%d %H:%M:%S')}")
     logger.info("=" * 65)
 
-    phase1_runs, phase2_runs = find_active_and_pending_sessions(repo, token)
+    phase1_runs, phase2_runs = find_active_and_pending_sessions(
+        repo, token, lookback_days=lookback_days
+    )
     logger.info(f"解析完成：共找到 {len(phase1_runs)} 個 Phase 1 暫停紀錄，{len(phase2_runs)} 個 Phase 2 續傳紀錄。")
 
     triggered_results = []
@@ -246,6 +295,7 @@ def check_and_trigger_resumes(
         sess = p1["session_data"]
         filename = sess.get("video_filename", "未知影片")
         upload_url = sess.get("upload_url", "")
+        session_id = sess.get("session_id") or make_session_id(upload_url)
         target_resume_str = sess.get("target_resume_at")
         target_resume_dt = parse_iso_datetime(target_resume_str)
         privacy = sess.get("privacy", "unlisted")
@@ -258,12 +308,14 @@ def check_and_trigger_resumes(
         logger.info("-" * 55)
         logger.info(f"📹 檢查目標任務: {filename}")
         logger.info(f"   來源 Run: #{source_run_id}")
+        logger.info(f"   Session ID: {session_id or '未知'}")
         logger.info(f"   預計續傳時間 (台灣時間): {tw_target_time}")
 
         # ── 1. 檢查是否已有關聯的 Phase 2 續傳在運行或已完成 ──
         is_already_handled = False
         skip_reason = ""
 
+        failed_attempts = 0
         for p2 in phase2_runs:
             p2_status = p2.get("status")
             p2_conclusion = p2.get("conclusion")
@@ -272,12 +324,18 @@ def check_and_trigger_resumes(
             p2_uurl = p2.get("upload_url", "")
             p2_fname = p2.get("filename", "")
             p2_log = p2.get("log_text", "")
+            p2_session_id = p2.get("session_id", "")
+            p2_job_name = p2.get("job_name", "")
 
             # 比對條件：upload_url 相同 或 (檔名相同 且 Phase 2 建立時間在 Phase 1 之後)
             is_match = False
-            if upload_url and (upload_url in p2_uurl or upload_url in p2_log):
+            if session_id and p2_session_id == session_id:
+                is_match = True
+            elif upload_url and (upload_url in p2_uurl or upload_url in p2_log):
                 is_match = True
             elif filename and p2_fname == filename and p2_created_dt and p1_created_dt and p2_created_dt >= p1_created_dt:
+                is_match = True
+            elif sess.get("custom_title") and sess.get("custom_title") in p2_job_name and p2_created_dt and p1_created_dt and p2_created_dt >= p1_created_dt:
                 is_match = True
 
             if is_match:
@@ -290,9 +348,17 @@ def check_and_trigger_resumes(
                     yt_link = p2.get("yt_url", "已完成")
                     skip_reason = f"該任務先前已被 Phase 2 Run #{p2_run_id} 成功發布 (YouTube: {yt_link})"
                     break
+                elif p2_status == "completed" and p2_conclusion in ("failure", "cancelled", "timed_out"):
+                    failed_attempts += 1
 
         if is_already_handled:
             logger.info(f"   ⏭️ [略過] {skip_reason}。")
+            continue
+
+        if failed_attempts >= max_retries:
+            logger.error(
+                f"   🛑 [停止重試] Phase 2 已失敗 {failed_attempts} 次，達上限 {max_retries}；請人工檢查。"
+            )
             continue
 
         # ── 2. 檢查預約時間是否到達 ──
@@ -317,7 +383,8 @@ def check_and_trigger_resumes(
             triggered_results.append({
                 "filename": filename,
                 "action": "dry_run_triggered",
-                "upload_url": upload_url
+                "upload_url": upload_url,
+                "session_id": session_id,
             })
             continue
 
@@ -334,6 +401,7 @@ def check_and_trigger_resumes(
                 "action": "resume_last_2pct",
                 "video_filename": filename,
                 "upload_session_url": upload_url,
+                "session_id": session_id,
                 "privacy": privacy,
                 "custom_title": sess.get("custom_title", "")
             }
@@ -347,6 +415,7 @@ def check_and_trigger_resumes(
                     "filename": filename,
                     "action": "dispatched",
                     "upload_url": upload_url,
+                    "session_id": session_id,
                     "target_resume_tw": tw_target_time
                 })
             else:

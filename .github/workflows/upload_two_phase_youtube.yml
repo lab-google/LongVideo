@@ -25,6 +25,11 @@ on:
         required: false
         type: string
         default: ''
+      session_id:
+        description: '[續傳識別碼] Phase 1 session 的非敏感唯一 ID'
+        required: false
+        type: string
+        default: ''
       privacy:
         description: 'YouTube 影片隱私權限'
         required: true
@@ -51,7 +56,7 @@ on:
         default: '0'
 
 concurrency:
-  group: two-phase-${{ github.event.inputs.custom_title || format('{0}-{1}h{2}m', github.event.inputs.video_filename, github.event.inputs.delay_hours || '0', github.event.inputs.delay_minutes || '0') }}
+  group: two-phase-${{ github.event.inputs.action }}-${{ github.event.inputs.session_id || github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -59,7 +64,7 @@ permissions:
 
 jobs:
   two_phase_upload:
-    name: "${{ github.event.inputs.action == 'pause_at_98' && 'Phase 1' || 'Phase 2' }}: ${{ github.event.inputs.custom_title || github.event.inputs.video_filename }}"
+    name: "${{ github.event.inputs.action == 'pause_at_98' && 'Phase 1' || 'Phase 2' }}: ${{ github.event.inputs.custom_title || github.event.inputs.video_filename }} ${{ github.event.inputs.session_id != '' && format('[session:{0}]', github.event.inputs.session_id) || '' }}"
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
@@ -87,6 +92,7 @@ jobs:
           PRIVACY: ${{ github.event.inputs.privacy }}
           TITLE: ${{ github.event.inputs.custom_title }}
           SESSION_URL: ${{ github.event.inputs.upload_session_url }}
+          SESSION_ID: ${{ github.event.inputs.session_id }}
           DELAY_HOURS: ${{ github.event.inputs.delay_hours || '24' }}
           DELAY_MINUTES: ${{ github.event.inputs.delay_minutes || '0' }}
           YOUTUBE_CLIENT_ID_1: ${{ secrets.YOUTUBE_CLIENT_ID_1 }}

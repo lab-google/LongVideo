@@ -3,8 +3,8 @@ run-name: "🔍 定時巡檢 Phase 2 續傳 (5m)"
 
 on:
   schedule:
-    # 每 5 分鐘定期巡檢一次（GitHub Actions 最高頻率）
-    - cron: '*/5 * * * *'
+    # 避開整點尖峰；GitHub schedule 是 best-effort，巡檢器會補做所有已到期任務。
+    - cron: '2-57/5 * * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -16,6 +16,10 @@ on:
 permissions:
   actions: write
   contents: read
+
+concurrency:
+  group: youtube-auto-resume-scheduler
+  cancel-in-progress: false
 
 jobs:
   check_and_auto_resume:
@@ -44,6 +48,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
           GITHUB_BRANCH: ${{ github.ref_name }}
+          AUTO_RESUME_LOOKBACK_DAYS: "14"
+          AUTO_RESUME_MAX_RETRIES: "3"
         run: |
           set -eo pipefail
 
