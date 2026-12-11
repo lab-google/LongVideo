@@ -17,7 +17,7 @@ TARGET_DATASET = os.getenv("TARGET_DATASET", "hub-google/audiobook-archive")
 TARGET_FOLDER = os.getenv("TARGET_FOLDER", "LongVideo")
 
 # GitHub Settings
-GITHUB_REPO = os.getenv("GITHUB_REPO", "hub-google/LongVideo")
+GITHUB_REPO = os.getenv("GITHUB_REPO", "lab-google/LongVideo")
 GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "master")
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 

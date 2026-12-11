@@ -432,7 +432,7 @@ def check_and_trigger_resumes(
 
 def main():
     parser = argparse.ArgumentParser(description="YouTube Two-Phase Auto Resume Checker")
-    parser.add_argument("--repo", default=GITHUB_REPO, help="GitHub 儲存庫 (例如 hub-google/LongVideo)")
+    parser.add_argument("--repo", default=GITHUB_REPO, help="GitHub 儲存庫 (例如 lab-google/LongVideo)")
     parser.add_argument("--branch", default=GITHUB_BRANCH, help="目標分支 (預設 master)")
     parser.add_argument("--token", default=GITHUB_TOKEN, help="GitHub Token")
     parser.add_argument("--dry-run", action="store_true", help="僅檢查不發送觸發請求")
